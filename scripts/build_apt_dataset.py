@@ -234,9 +234,19 @@ def main() -> None:
 
     cif_rng = np.random.RandomState(int(args.seed) + 12345)
 
+    cif_rng = np.random.RandomState(int(args.seed) + 12345)
+
     def make_job(gidx: int) -> Dict[str, Any]:
         cif_path = cif_files[int(cif_rng.randint(0, len(cif_files)))]
-        sample_seed = int(args.seed) + 1000003 * int(gidx) + 17 * int(attempts[gidx])
+
+     # RandomState seed must be 0..2**32-1. Fold deterministically into uint32.
+        sample_seed64 = (
+            np.uint64(int(args.seed))
+            + np.uint64(1000003) * np.uint64(int(gidx))
+            + np.uint64(17) * np.uint64(int(attempts[gidx]))
+        )
+        sample_seed = int(np.uint32(sample_seed64))
+
         return {"cif_path": cif_path, "seed": sample_seed, "spec_dict": asdict(spec)}
 
     max_inflight = max(4, int(args.workers) * 4)

@@ -217,7 +217,10 @@ def tokenize_one(atoms: Atoms, spec: APTSpec, seed: int) -> Tuple[np.ndarray, Di
       tokens_u8: (NMAX,4) uint8
       stats: dict
     """
-    rng = np.random.RandomState(int(seed))
+    # RandomState requires 0 <= seed <= 2**32 - 1.
+    # Fold any python int into uint32 deterministically.
+    seed_u32 = int(np.uint32(seed))
+    rng = np.random.RandomState(seed_u32)
 
     # choose center on original atoms
     center_idx, center_info = _choose_center_index(atoms, spec.center_mode, rng)

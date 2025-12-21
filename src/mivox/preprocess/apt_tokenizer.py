@@ -1,339 +1,308 @@
+# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple, Any, List
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-
-try:
-    from ase import Atoms
-    from ase.io import read as ase_read
-except Exception as e:
-    raise ImportError(
-        "ASE が必要です。requirements / 環境に ase を導入してください。"
-    ) from e
+from ase import Atoms
 
 
 @dataclass(frozen=True)
-class APTTokenizerConfig:
-    box_length: float = 14.5        # L [Å]
-    voxel_size: float = 0.5         # Box [Å]
-    nmax: int = 550                 # 固定長
-    empty_ratio: float = 0.5        # Nempty ≈ Nreal * empty_ratio
-    rotation: str = "discrete"      # "discrete" | "random"
-    jitter_std: float = 0.0         # 0で無効
-    # 衝突ルール: "closest_to_center" のみ実装（仕様のデフォルト）
-    collision_rule: str = "closest_to_center"
+class APTSpec:
+    box_length: float = 14.5  # L
+    voxel_size: float = 0.5   # Box
+    nmax: int = 550
+    empty_ratio: float = 0.5
+    jitter_std: float = 0.0
+    rotation: str = "discrete"  # "discrete" | "random"
+    center_mode: str = "random" # "random" | "all" | "oxygen"
 
-    # 特殊トークン（固定）
+    # fixed special tokens
     pad_z: int = 120
     mask_z: int = 121
-
-    # Empty atom
     empty_z: int = 0
 
+    def grid_size(self) -> int:
+        # MUST be derived; no hardcode
+        return int(round(self.box_length / self.voxel_size))
 
-class APTTokenizer:
+    def pad_token(self) -> np.ndarray:
+        N = self.grid_size()
+        return np.array([self.pad_z, N, N, N], dtype=np.uint8)
+
+    def mask_token(self) -> np.ndarray:
+        N = self.grid_size()
+        return np.array([self.mask_z, N, N, N], dtype=np.uint8)
+
+
+def _rotation_matrix_z(theta: float) -> np.ndarray:
+    c = float(np.cos(theta))
+    s = float(np.sin(theta))
+    return np.array([[c, -s, 0.0],
+                     [s,  c, 0.0],
+                     [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _apply_rotation(positions: np.ndarray, rotation: str, rng: np.random.RandomState) -> Tuple[np.ndarray, Dict]:
+    if rotation == "discrete":
+        k = int(rng.randint(0, 4))  # 0,1,2,3
+        theta = (np.pi / 2.0) * k
+        R = _rotation_matrix_z(theta)
+        return positions @ R.T, {"mode": "discrete_z", "k": k, "theta": float(theta)}
+    elif rotation == "random":
+        # Continuous rotation around z (no extra deps)
+        theta = float(rng.uniform(0.0, 2.0 * np.pi))
+        R = _rotation_matrix_z(theta)
+        return positions @ R.T, {"mode": "random_z", "theta": float(theta)}
+    else:
+        raise ValueError(f"Unknown rotation={rotation}. Use discrete|random.")
+
+
+def _choose_center_index(atoms: Atoms, center_mode: str, rng: np.random.RandomState) -> Tuple[int, Dict]:
+    numbers = atoms.get_atomic_numbers()
+    n = len(numbers)
+    if n == 0:
+        raise ValueError("No atoms in structure.")
+
+    if center_mode == "random":
+        idx = int(rng.randint(0, n))
+        return idx, {"center_mode": "random", "fallback": False}
+    elif center_mode == "all":
+        # In tokenizer we still pick one center per sample; enumeration is handled in dataset builder if needed.
+        idx = int(rng.randint(0, n))
+        return idx, {"center_mode": "all(random_pick)", "fallback": False}
+    elif center_mode == "oxygen":
+        oxygen = np.where(numbers == 8)[0]
+        if len(oxygen) > 0:
+            idx = int(oxygen[int(rng.randint(0, len(oxygen)))])
+            return idx, {"center_mode": "oxygen", "fallback": False}
+        # fallback strategy (required): use random center
+        idx = int(rng.randint(0, n))
+        return idx, {"center_mode": "oxygen->random_fallback", "fallback": True}
+    else:
+        raise ValueError(f"Unknown center_mode={center_mode}. Use random|all|oxygen.")
+
+
+def _make_supercell_around_origin(atoms: Atoms, box_length: float) -> Atoms:
     """
-    CIF(ASE Atoms) -> APT token sequence: [NMAX, 4] uint8
-    token = (Z, nx, ny, nz)
-
-    仕様要点:
-      - N = int(round(L / Box))（ハードコード禁止）
-      - 実座標インデックス nx,ny,nz ∈ {0..N-1}
-      - [PAD] = (Z=120, nx=ny=nz=N)
-      - [MASK] = (Z=121, nx=ny=nz=N)
-      - Empty atom: Z=0
-      - 中心原子固定 -> 回転 -> (任意)ジッター -> PBC対策(スーパーセル) -> クロップ -> 格子化
-      - 同一格子衝突: 中心(原点)に近い原子を優先して1つ残す
-      - Empty追加: 実原子から6近傍にずらす（未占有・範囲内のみ）
-      - 長さ調整: >NMAX は中心距離優先で間引き、<NMAX はPADで埋める
+    Best-effort PBC handling:
+    - If atoms has pbc and a valid cell, repeat to cover [-L/2, L/2) around origin.
+    - We create repeats and shift so that negative/positive images exist around origin.
     """
+    a = atoms.cell.lengths()
+    if a is None or np.any(np.asarray(a) <= 1e-8):
+        return atoms
+    if not np.any(atoms.get_pbc()):
+        return atoms
 
-    def __init__(self, cfg: APTTokenizerConfig):
-        self.cfg = cfg
-        self.N = int(round(cfg.box_length / cfg.voxel_size))
-        # 仕様に沿い、導出でNを決める（N=29 等の直書き禁止）
-        if self.N <= 0:
-            raise ValueError(f"Invalid N computed: N={self.N} from L={cfg.box_length}, Box={cfg.voxel_size}")
+    # repeat counts per axis, at least 1
+    # +2 margin is conservative
+    rx = max(1, int(np.ceil(box_length / float(a[0]))) + 2)
+    ry = max(1, int(np.ceil(box_length / float(a[1]))) + 2)
+    rz = max(1, int(np.ceil(box_length / float(a[2]))) + 2)
 
-        # PAD/MASK の座標は N（実座標は最大N-1）
-        self.PAD_TOKEN = (cfg.pad_z, self.N, self.N, self.N)
-        self.MASK_TOKEN = (cfg.mask_z, self.N, self.N, self.N)
+    # shift before repeat so that origin is near the center of the supercell
+    shift = -(rx // 2) * atoms.cell[0] -(ry // 2) * atoms.cell[1] -(rz // 2) * atoms.cell[2]
+    tmp = atoms.copy()
+    tmp.translate(shift)
 
-        # 量子化境界
-        self.half = cfg.box_length / 2.0
+    sup = tmp.repeat((rx, ry, rz))
+    return sup
 
-    def tokenize_cif(
-        self,
-        cif_path: str,
-        center_index: int,
-        seed: int,
-        rotation_param: Optional[float | int] = None,
-    ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """
-        rotation_param:
-          - rotation="discrete": int {0,1,2,3}  (0/90/180/270)
-          - rotation="random": float angle [rad) (z軸回り連続)
-        """
-        rng = np.random.default_rng(int(seed))
-        try:
-            atoms = ase_read(cif_path)
-        except Exception as e:
-            raise RuntimeError(f"CIF読み込み失敗: {cif_path}") from e
 
-        return self.tokenize_atoms(atoms, center_index=center_index, rng=rng, rotation_param=rotation_param)
+def _crop_positions(numbers: np.ndarray, positions: np.ndarray, L: float) -> Tuple[np.ndarray, np.ndarray]:
+    half = L / 2.0
+    mask = np.all((positions >= -half) & (positions < half), axis=1)
+    return numbers[mask], positions[mask]
 
-    def tokenize_atoms(
-        self,
-        atoms: "Atoms",
-        center_index: int,
-        rng: np.random.Generator,
-        rotation_param: Optional[float | int] = None,
-    ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        cfg = self.cfg
 
-        if len(atoms) == 0:
-            # 空構造は全PAD
-            arr = self._pad_only()
-            stats = {"n_real": 0, "n_empty": 0, "collisions": 0, "note": "empty_atoms"}
-            return arr, stats
+def _voxelize(numbers: np.ndarray, positions: np.ndarray, spec: APTSpec) -> Tuple[List[Tuple[int,int,int,int]], Dict]:
+    """
+    Convert atoms inside crop box to (Z,nx,ny,nz) tokens with collision resolution.
+    Default collision rule: keep atom closest to origin.
+    """
+    N = spec.grid_size()
+    L = spec.box_length
+    Box = spec.voxel_size
 
-        if not (0 <= center_index < len(atoms)):
-            raise IndexError(f"center_index out of range: {center_index} for natoms={len(atoms)}")
+    half = L / 2.0
 
-        # --- 1) 中心原子を原点へ平行移動 ---
-        atoms = atoms.copy()
-        center_pos = atoms.positions[center_index].copy()
-        atoms.translate(-center_pos)
+    # shift to [0, L) then floor
+    shifted = positions + half
+    coords_f = np.floor(shifted / Box).astype(np.int64)
 
-        # --- 2) PBC対策: クロップ欠け防止のため必要に応じてスーパーセル化 ---
-        repeats = (1, 1, 1)
-        if getattr(atoms, "pbc", None) is not None and np.any(atoms.pbc):
-            atoms, repeats = self._maybe_make_supercell(atoms)
+    # range check
+    in_range = np.all((coords_f >= 0) & (coords_f < N), axis=1)
+    coords_f = coords_f[in_range]
+    nums = numbers[in_range]
+    pos = positions[in_range]
 
-        # --- 3) 回転（デフォルト: 離散 0/90/180/270 z軸回り） ---
-        R = self._rotation_matrix_z(rng=rng, rotation_param=rotation_param)
-        pos = atoms.positions @ R.T
+    collisions = 0
+    chosen: Dict[Tuple[int,int,int], Tuple[int, float]] = {}
+    # map voxel -> (index in final list, dist2)
+    final: List[Tuple[int,int,int,int]] = []
+    d2_list: List[float] = []
 
-        # --- 4) (オプション) ジッター ---
-        if cfg.jitter_std and cfg.jitter_std > 0:
-            pos = pos + rng.normal(0.0, cfg.jitter_std, size=pos.shape)
+    for z, (nx, ny, nz), p in zip(nums, coords_f, pos):
+        key = (int(nx), int(ny), int(nz))
+        d2 = float(p[0]*p[0] + p[1]*p[1] + p[2]*p[2])
 
-        numbers = atoms.get_atomic_numbers().astype(np.int32)
-
-        # --- 5) クロップ: 原点中心 [-L/2, L/2) ---
-        in_mask = np.all((pos >= -self.half) & (pos < self.half), axis=1)
-        pos = pos[in_mask]
-        numbers = numbers[in_mask]
-
-        # クロップ後ゼロの場合
-        if len(numbers) == 0:
-            arr = self._pad_only()
-            stats = {"n_real": 0, "n_empty": 0, "collisions": 0, "repeats": repeats, "crop_kept": 0}
-            return arr, stats
-
-        # --- 6) 格子化: nx=floor((x+L/2)/Box) ---
-        coords_f = (pos + self.half) / cfg.voxel_size
-        coords = np.floor(coords_f).astype(np.int32)
-
-        # 範囲外除外（安全側）
-        in_grid = np.all((coords >= 0) & (coords < self.N), axis=1)
-        coords = coords[in_grid]
-        numbers = numbers[in_grid]
-        pos = pos[in_grid]
-
-        # --- 7) 同一格子衝突: 中心に近い原子を優先 ---
-        collisions = 0
-        voxel_best: Dict[Tuple[int, int, int], Tuple[float, int]] = {}
-        voxel_posbest: Dict[Tuple[int, int, int], np.ndarray] = {}
-
-        for i in range(len(numbers)):
-            key = (int(coords[i, 0]), int(coords[i, 1]), int(coords[i, 2]))
-            dist2 = float(pos[i, 0] ** 2 + pos[i, 1] ** 2 + pos[i, 2] ** 2)
-            z = int(numbers[i])
-
-            if key not in voxel_best:
-                voxel_best[key] = (dist2, z)
-                voxel_posbest[key] = pos[i]
-            else:
-                collisions += 1
-                prev_dist2, prev_z = voxel_best[key]
-                # デフォルトルール: 原点に近い方を残す
-                if dist2 < prev_dist2:
-                    voxel_best[key] = (dist2, z)
-                    voxel_posbest[key] = pos[i]
-                # tieは既存維持（決定性維持）
-
-        real_tokens: List[Tuple[int, int, int, int]] = []
-        real_dist2: List[float] = []
-        occ = set()
-
-        for (nx, ny, nz), (dist2, z) in voxel_best.items():
-            real_tokens.append((z, nx, ny, nz))
-            real_dist2.append(dist2)
-            occ.add((nx, ny, nz))
-
-        n_real = len(real_tokens)
-
-        # --- 8) Empty atom 追加 ---
-        target_empty = int(round(n_real * float(cfg.empty_ratio))) if n_real > 0 else 0
-        empty_tokens: List[Tuple[int, int, int, int]] = []
-
-        # 6近傍
-        neighbors = np.array([
-            [1, 0, 0], [-1, 0, 0],
-            [0, 1, 0], [0, -1, 0],
-            [0, 0, 1], [0, 0, -1],
-        ], dtype=np.int32)
-
-        attempts = 0
-        max_attempts = max(50, target_empty * 20)
-
-        while len(empty_tokens) < target_empty and attempts < max_attempts and n_real > 0:
-            attempts += 1
-            ref_i = int(rng.integers(0, n_real))
-            ref = np.array(real_tokens[ref_i][1:], dtype=np.int32)  # (nx,ny,nz)
-            d = neighbors[int(rng.integers(0, 6))]
-            cand = ref + d
-            cx, cy, cz = int(cand[0]), int(cand[1]), int(cand[2])
-            if not (0 <= cx < self.N and 0 <= cy < self.N and 0 <= cz < self.N):
-                continue
-            if (cx, cy, cz) in occ:
-                continue
-            occ.add((cx, cy, cz))
-            empty_tokens.append((cfg.empty_z, cx, cy, cz))
-
-        n_empty = len(empty_tokens)
-
-        # --- 9) NMAXへ整形（中心距離優先） ---
-        # dist: 実原子は実座標 dist2 を採用、Emptyはボクセル中心で近似
-        tokens_all: List[Tuple[int, int, int, int]] = []
-        d2_all: List[float] = []
-
-        tokens_all.extend(real_tokens)
-        d2_all.extend(real_dist2)
-
-        if n_empty > 0:
-            # ボクセル中心座標で距離算出
-            for (z, nx, ny, nz) in empty_tokens:
-                cx = (nx + 0.5) * cfg.voxel_size - self.half
-                cy = (ny + 0.5) * cfg.voxel_size - self.half
-                cz = (nz + 0.5) * cfg.voxel_size - self.half
-                d2_all.append(float(cx * cx + cy * cy + cz * cz))
-                tokens_all.append((z, nx, ny, nz))
-
-        # >NMAX: dist昇順で間引き（決定性のため、同距離は元順）
-        if len(tokens_all) > cfg.nmax:
-            idx = np.arange(len(tokens_all))
-            # 安定ソート: (dist2, idx) で決定性
-            order = np.lexsort((idx, np.array(d2_all, dtype=np.float64)))
-            keep = order[: cfg.nmax]
-            tokens_all = [tokens_all[i] for i in keep]
-        # <NMAX: PADで埋める（後でまとめて）
-
-        out = self._pad_only()
-        n_keep = min(len(tokens_all), cfg.nmax)
-        for i in range(n_keep):
-            z, nx, ny, nz = tokens_all[i]
-            out[i, 0] = np.uint8(z)
-            out[i, 1] = np.uint8(nx)
-            out[i, 2] = np.uint8(ny)
-            out[i, 3] = np.uint8(nz)
-
-        stats: Dict[str, Any] = {
-            "n_real": int(n_real),
-            "n_empty": int(n_empty),
-            "collisions": int(collisions),
-            "repeats": repeats,
-            "crop_kept": int(len(numbers)),
-        }
-        return out, stats
-
-    def _pad_only(self) -> np.ndarray:
-        cfg = self.cfg
-        out = np.empty((cfg.nmax, 4), dtype=np.uint8)
-        out[:, 0] = np.uint8(cfg.pad_z)
-        out[:, 1] = np.uint8(self.N)
-        out[:, 2] = np.uint8(self.N)
-        out[:, 3] = np.uint8(self.N)
-        return out
-
-    def _rotation_matrix_z(
-        self,
-        rng: np.random.Generator,
-        rotation_param: Optional[float | int],
-    ) -> np.ndarray:
-        cfg = self.cfg
-        if cfg.rotation == "discrete":
-            if rotation_param is None:
-                k = int(rng.integers(0, 4))
-            else:
-                k = int(rotation_param)
-            angle = (np.pi / 2.0) * (k % 4)
-        elif cfg.rotation == "random":
-            # 仕様: 連続回転も選べる設計（z軸回り連続を採用）
-            if rotation_param is None:
-                angle = float(rng.random() * 2.0 * np.pi)
-            else:
-                angle = float(rotation_param)
+        if key not in chosen:
+            chosen[key] = (len(final), d2)
+            final.append((int(z), int(nx), int(ny), int(nz)))
+            d2_list.append(d2)
         else:
-            raise ValueError(f"Unknown rotation mode: {cfg.rotation}")
+            collisions += 1
+            idx_existing, d2_existing = chosen[key]
+            if d2 < d2_existing:
+                # replace with closer atom
+                final[idx_existing] = (int(z), int(nx), int(ny), int(nz))
+                d2_list[idx_existing] = d2
+                chosen[key] = (idx_existing, d2)
 
-        c = float(np.cos(angle))
-        s = float(np.sin(angle))
-        R = np.array(
-            [
-                [c, -s, 0.0],
-                [s,  c, 0.0],
-                [0.0, 0.0, 1.0],
-            ],
-            dtype=np.float64,
-        )
-        return R
+    stats = {
+        "n_real_after_crop": int(len(nums)),
+        "n_real_after_voxel": int(len(final)),
+        "collisions": int(collisions),
+    }
+    # store d2 list for later sorting
+    stats["_d2_list"] = d2_list
+    return final, stats
 
-    def _maybe_make_supercell(self, atoms: "Atoms") -> Tuple["Atoms", Tuple[int, int, int]]:
-        """
-        PBC対策:
-          クロップが欠けないよう、必要に応じてスーパーセル化してから空間抽出する。
 
-        注意:
-          C2DB由来DBのセル定義/真空層の扱いはケース依存のため、ここは保守的に実装。
-          - 要確認: セルが極端に小さい/歪んだ場合、repeatが大きくなり得る。
-        """
-        L = float(self.cfg.box_length)
+def _add_empty_atoms(tokens: List[Tuple[int,int,int,int]], spec: APTSpec, rng: np.random.RandomState) -> Tuple[List[Tuple[int,int,int,int]], Dict]:
+    N = spec.grid_size()
 
-        cell = atoms.get_cell()
-        vecs = np.array(cell.array, dtype=np.float64)  # (3,3)
-        norms = np.linalg.norm(vecs, axis=1)           # 各格子ベクトル長
+    # Occupied voxels
+    occ = set((nx, ny, nz) for (_, nx, ny, nz) in tokens)
 
-        # pbc=Falseの軸はrepeat=1に固定
-        pbc = np.array(atoms.pbc, dtype=bool)
+    real = [t for t in tokens if t[0] != spec.empty_z]
+    n_real = len(real)
 
-        repeats = []
-        for i in range(3):
-            if not pbc[i]:
-                repeats.append(1)
-                continue
-            li = float(norms[i]) if norms[i] > 1e-8 else 0.0
-            if li <= 1e-8:
-                repeats.append(1)
-                continue
-            # L を十分覆う + 余裕2（中心周りを含める意図）
-            r = int(np.ceil(L / li)) + 2
-            repeats.append(max(1, r))
+    target = int(round(n_real * float(spec.empty_ratio)))
+    if target <= 0 or n_real == 0:
+        return tokens, {"n_empty_added": 0, "n_empty_target": int(target), "empty_trials": 0}
 
-        rx, ry, rz = repeats[0], repeats[1], repeats[2]
+    dirs = [(1,0,0), (-1,0,0), (0,1,0), (0,-1,0), (0,0,1), (0,0,-1)]
+    max_trials = max(100, target * 30)
 
-        # repeatが過大になるリスクのガード（破局回避）
-        # ※本当はデータ側のセル品質確認が望ましい（要確認）
-        cap = 9
-        rx = min(rx, cap)
-        ry = min(ry, cap)
-        rz = min(rz, cap)
+    added = 0
+    trials = 0
+    out = list(tokens)
 
-        if (rx, ry, rz) == (1, 1, 1):
-            return atoms, (1, 1, 1)
+    while added < target and trials < max_trials:
+        trials += 1
+        z, nx, ny, nz = real[int(rng.randint(0, n_real))]
+        dx, dy, dz = dirs[int(rng.randint(0, 6))]
+        cx, cy, cz = nx + dx, ny + dy, nz + dz
+        if not (0 <= cx < N and 0 <= cy < N and 0 <= cz < N):
+            continue
+        if (cx, cy, cz) in occ:
+            continue
+        out.append((spec.empty_z, int(cx), int(cy), int(cz)))
+        occ.add((cx, cy, cz))
+        added += 1
 
-        sup = atoms.repeat((rx, ry, rz))
-        return sup, (rx, ry, rz)
+    return out, {"n_empty_added": int(added), "n_empty_target": int(target), "empty_trials": int(trials)}
+
+
+def tokenize_one(atoms: Atoms, spec: APTSpec, seed: int) -> Tuple[np.ndarray, Dict]:
+    """
+    Full pipeline for 1 sample:
+      choose center -> translate -> supercell repeat (best-effort) -> rotate -> jitter -> crop -> voxelize -> add empty
+      -> sort by center distance -> trim/pad to NMAX
+
+    Returns:
+      tokens_u8: (NMAX,4) uint8
+      stats: dict
+    """
+    rng = np.random.RandomState(int(seed))
+
+    # choose center on original atoms
+    center_idx, center_info = _choose_center_index(atoms, spec.center_mode, rng)
+    positions = atoms.get_positions().astype(np.float64, copy=True)
+    numbers = atoms.get_atomic_numbers().astype(np.int64, copy=False)
+
+    center_pos = positions[center_idx].copy()
+    positions -= center_pos
+
+    tmp = atoms.copy()
+    tmp.set_positions(positions)
+
+    # PBC / supercell
+    tmp = _make_supercell_around_origin(tmp, spec.box_length)
+
+    # rotate
+    pos = tmp.get_positions().astype(np.float64, copy=True)
+    pos, rot_info = _apply_rotation(pos, spec.rotation, rng)
+
+    # jitter
+    if float(spec.jitter_std) > 0.0:
+        pos = pos + rng.normal(loc=0.0, scale=float(spec.jitter_std), size=pos.shape)
+
+    nums = tmp.get_atomic_numbers().astype(np.int64, copy=False)
+
+    # crop
+    nums_c, pos_c = _crop_positions(nums, pos, spec.box_length)
+
+    # voxelize + collisions
+    tokens, vstats = _voxelize(nums_c, pos_c, spec)
+    d2_list = vstats.pop("_d2_list")
+
+    # empty atoms
+    tokens2, estats = _add_empty_atoms(tokens, spec, rng)
+
+    # build distance list (empty tokens: use voxel center distance approx)
+    N = spec.grid_size()
+    L = spec.box_length
+    Box = spec.voxel_size
+    half = L / 2.0
+
+    d2_all: List[float] = []
+    occ_map: Dict[Tuple[int,int,int], float] = {}
+    # distances for real tokens already computed in d2_list aligned with original "tokens"
+    # create a map for those
+    for (t, d2) in zip(tokens, d2_list):
+        _, nx, ny, nz = t
+        occ_map[(nx, ny, nz)] = float(d2)
+
+    for (z, nx, ny, nz) in tokens2:
+        if z != spec.empty_z and (nx, ny, nz) in occ_map:
+            d2_all.append(occ_map[(nx, ny, nz)])
+        else:
+            # approximate: voxel center coordinate in continuous space
+            cx = (nx + 0.5) * Box - half
+            cy = (ny + 0.5) * Box - half
+            cz = (nz + 0.5) * Box - half
+            d2_all.append(float(cx*cx + cy*cy + cz*cz))
+
+    # sort by distance
+    order = np.argsort(np.asarray(d2_all, dtype=np.float64))
+    tokens_sorted = [tokens2[i] for i in order.tolist()]
+
+    # trim/pad
+    pad = spec.pad_token()
+    out = np.empty((spec.nmax, 4), dtype=np.uint8)
+    out[:] = pad[None, :]
+
+    keep = min(spec.nmax, len(tokens_sorted))
+    for i in range(keep):
+        z, nx, ny, nz = tokens_sorted[i]
+        out[i, 0] = np.uint8(z)
+        out[i, 1] = np.uint8(nx)
+        out[i, 2] = np.uint8(ny)
+        out[i, 3] = np.uint8(nz)
+
+    stats = {
+        **center_info,
+        "rotation_info": rot_info,
+        "n_after_crop": int(len(nums_c)),
+        "n_tokens_real": int(vstats.get("n_real_after_voxel", 0)),
+        "collisions": int(vstats.get("collisions", 0)),
+        **estats,
+        "n_tokens_total_before_pad": int(len(tokens_sorted)),
+        "n_kept": int(keep),
+        "N": int(N),
+    }
+    return out, stats

@@ -15,3 +15,10 @@ data/processed/**
 
 # OS
 .DS_Store
+
+# training outputs / checkpoints
+runs/
+**/*.ckpt
+**/*.pt
+**/*.pth
+**/*.onnx

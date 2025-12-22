@@ -2,24 +2,22 @@
 # -*- coding: utf-8 -*-
 
 """
-APT MLM pretraining (experiment-ready, operational minimum).
+APT MLM pretraining (experiment-ready, Step B: evaluation breakdown).
 
-Guarantees:
-- One command:
-  (1) train -> (2) checkpoint save -> (3) val eval -> (4) resume
-- Experiment directory:
-  runs/apt_mlm/<timestamp_or_expname>/
-    - config.json
-    - metrics.jsonl
-    - last.ckpt
-    - best.ckpt (by val_loss)
+Adds:
+- masked_acc breakdown:
+  * total
+  * real (Z>0)
+  * empty (Z==0)
+  * seenZ (Z seen in train)
+  * unseenZ (Z NOT seen in train)
+- best.ckpt updated also at final eval (even if eval_every not hit)
 
-Data:
-- tokens: uint8 [S, NMAX, 4], token=(Z,nx,ny,nz)
-- PAD_Z=120, MASK_Z=121, PAD coords=(N,N,N)
-
-MLM:
-- z-only masking (coords kept)
+Keeps:
+- runs/apt_mlm/<exp_name>/
+  config.json, metrics.jsonl, last.ckpt, best.ckpt
+- resume support
+- preload-device gpu (no repeated transfers)
 """
 
 from __future__ import annotations
@@ -69,7 +67,6 @@ def append_jsonl(path: Path, obj: Dict) -> None:
 
 
 def seed_all(seed: int) -> None:
-    # Prefer repo helper if present
     try:
         from src.mivox.utils.seed import seed_all as _seed_all  # type: ignore
         _seed_all(int(seed))
@@ -117,7 +114,6 @@ def torch_amp_objects(device: torch.device, enabled: bool):
     """
     enabled = bool(enabled and device.type == "cuda")
 
-    # New API: torch.amp
     try:
         from torch.amp import autocast as _autocast  # type: ignore[attr-defined]
         from torch.amp import GradScaler as _GradScaler  # type: ignore[attr-defined]
@@ -125,7 +121,6 @@ def torch_amp_objects(device: torch.device, enabled: bool):
         def autocast_ctx(enabled_flag: bool):
             return _autocast(device_type=device.type, enabled=bool(enabled_flag))
 
-        # GradScaler signature differs across versions
         try:
             scaler = _GradScaler(device_type=device.type, enabled=enabled)
         except TypeError:
@@ -135,7 +130,6 @@ def torch_amp_objects(device: torch.device, enabled: bool):
     except Exception:
         pass
 
-    # Old API: torch.cuda.amp
     from torch.cuda.amp import autocast as _autocast  # type: ignore
     from torch.cuda.amp import GradScaler as _GradScaler  # type: ignore
 
@@ -147,7 +141,7 @@ def torch_amp_objects(device: torch.device, enabled: bool):
 
 
 # -------------------------
-# Minimal model blocks (self-contained)
+# Minimal model blocks
 # -------------------------
 @dataclass
 class APTModelSpec:
@@ -190,10 +184,7 @@ class CrystalInputLayer(nn.Module):
         self.dropout = nn.Dropout(spec.dropout)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        if tokens.dtype != torch.long:
-            tok = tokens.long()
-        else:
-            tok = tokens
+        tok = tokens.long() if tokens.dtype != torch.long else tokens
 
         z = tok[..., 0].clamp_min(0)
         nx = tok[..., 1].clamp_min(0)
@@ -245,11 +236,10 @@ def load_split_npy(data_dir: Path, split: str) -> np.ndarray:
     path = data_dir / f"{split}.npy"
     if not path.exists():
         raise FileNotFoundError(f"{split}.npy not found: {path}")
-    return np.load(str(path), mmap_mode="r")  # memmap uint8
+    return np.load(str(path), mmap_mode="r")
 
 
 def np_to_torch_u8(x: np.ndarray, copy: bool) -> torch.Tensor:
-    # memmap is non-writable; copy allows pin_memory and avoids warnings.
     if copy:
         x = np.array(x, copy=True)
     return torch.from_numpy(x)  # uint8
@@ -259,8 +249,7 @@ def np_to_torch_u8(x: np.ndarray, copy: bool) -> torch.Tensor:
 # MLM helpers
 # -------------------------
 def build_pad_mask(tokens: torch.Tensor, pad_z: int) -> torch.Tensor:
-    # True = ignore
-    return (tokens[..., 0] == int(pad_z))
+    return (tokens[..., 0] == int(pad_z))  # True=PAD(ignore)
 
 
 def mlm_mask_z_only(
@@ -271,12 +260,9 @@ def mlm_mask_z_only(
     rng: Optional[torch.Generator],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    Input:
-      tokens: [B,N,4]
-      pad_mask: [B,N] True=PAD
-    Output:
-      tokens_in: [B,N,4] (Z replaced by MASK at mask positions)
-      labels_z:  [B,N] long, -100 for ignore
+    Z-only masking:
+      - coords kept
+      - labels_z has -100 where ignored
     """
     device = tokens.device
     B, N, _ = tokens.shape
@@ -299,12 +285,83 @@ def mlm_mask_z_only(
 
 
 @torch.no_grad()
-def masked_accuracy(logits: torch.Tensor, labels_z: torch.Tensor) -> float:
+def masked_metrics(
+    logits: torch.Tensor,
+    labels_z: torch.Tensor,
+    seen_z_mask: Optional[torch.Tensor] = None,
+) -> Dict[str, float]:
+    """
+    seen_z_mask: Bool tensor [V] where V=logits.size(-1); True for Z seen in train.
+    """
     pred = logits.argmax(dim=-1)
     m = (labels_z != -100)
-    if m.sum().item() == 0:
-        return 0.0
-    return float((pred[m] == labels_z[m]).float().mean().item())
+
+    # counts
+    n_mask = int(m.sum().item())
+    if n_mask == 0:
+        return {
+            "masked_acc": 0.0,
+            "masked_acc_real": 0.0,
+            "masked_acc_empty": 0.0,
+            "masked_acc_seenZ": 0.0,
+            "masked_acc_unseenZ": 0.0,
+            "n_mask": 0.0,
+            "n_mask_real": 0.0,
+            "n_mask_empty": 0.0,
+            "n_mask_seenZ": 0.0,
+            "n_mask_unseenZ": 0.0,
+        }
+
+    correct = (pred == labels_z)
+
+    def acc(mask: torch.Tensor) -> float:
+        k = int(mask.sum().item())
+        if k == 0:
+            return 0.0
+        return float(correct[mask].float().mean().item())
+
+    empty_m = m & (labels_z == 0)
+    real_m = m & (labels_z > 0)
+
+    if seen_z_mask is not None:
+        # safe indexing: replace ignore positions with 0 before indexing
+        lbl = labels_z.clone()
+        lbl[~m] = 0
+        lbl = lbl.clamp_min(0).clamp_max(seen_z_mask.numel() - 1)
+        seen_m = m & seen_z_mask[lbl]
+        unseen_m = m & (~seen_z_mask[lbl])
+    else:
+        seen_m = m & torch.zeros_like(m)
+        unseen_m = m & torch.zeros_like(m)
+
+    out = {
+        "masked_acc": acc(m),
+        "masked_acc_real": acc(real_m),
+        "masked_acc_empty": acc(empty_m),
+        "masked_acc_seenZ": acc(seen_m),
+        "masked_acc_unseenZ": acc(unseen_m),
+        "n_mask": float(n_mask),
+        "n_mask_real": float(int(real_m.sum().item())),
+        "n_mask_empty": float(int(empty_m.sum().item())),
+        "n_mask_seenZ": float(int(seen_m.sum().item())),
+        "n_mask_unseenZ": float(int(unseen_m.sum().item())),
+    }
+    return out
+
+
+def compute_seen_z_mask(train_tokens: torch.Tensor, pad_z: int, z_vocab: int, device: torch.device) -> torch.Tensor:
+    """
+    Build bool mask [z_vocab] where True for Z present in train (non-PAD).
+    Works whether train_tokens are on CPU or GPU.
+    """
+    z = train_tokens[..., 0].reshape(-1).long()
+    z = z[z != int(pad_z)]
+    # unique
+    uniq = torch.unique(z)
+    seen = torch.zeros((int(z_vocab),), dtype=torch.bool, device=device)
+    uniq = uniq[(uniq >= 0) & (uniq < int(z_vocab))]
+    seen[uniq] = True
+    return seen
 
 
 # -------------------------
@@ -347,11 +404,13 @@ def run_eval(
     amp_autocast,
     amp_enabled: bool,
     rng: Optional[torch.Generator],
-) -> Tuple[float, float]:
+    seen_z_mask: Optional[torch.Tensor],
+) -> Dict[str, float]:
     model.eval()
-    n = val_tokens.shape[0]
+    n = int(val_tokens.shape[0])
+
     losses = []
-    accs = []
+    mets = []
 
     for i in range(0, n, batch_size):
         batch = val_tokens[i : i + batch_size]
@@ -370,10 +429,25 @@ def run_eval(
             )
 
         losses.append(float(loss.item()))
-        accs.append(masked_accuracy(logits, labels_z))
+        mets.append(masked_metrics(logits, labels_z, seen_z_mask=seen_z_mask))
+
+    # aggregate
+    out = {
+        "val_loss": float(np.mean(losses)) if losses else 0.0,
+        "val_masked_acc": float(np.mean([m["masked_acc"] for m in mets])) if mets else 0.0,
+        "val_masked_acc_real": float(np.mean([m["masked_acc_real"] for m in mets])) if mets else 0.0,
+        "val_masked_acc_empty": float(np.mean([m["masked_acc_empty"] for m in mets])) if mets else 0.0,
+        "val_masked_acc_seenZ": float(np.mean([m["masked_acc_seenZ"] for m in mets])) if mets else 0.0,
+        "val_masked_acc_unseenZ": float(np.mean([m["masked_acc_unseenZ"] for m in mets])) if mets else 0.0,
+        "val_n_mask": float(np.mean([m["n_mask"] for m in mets])) if mets else 0.0,
+        "val_n_mask_real": float(np.mean([m["n_mask_real"] for m in mets])) if mets else 0.0,
+        "val_n_mask_empty": float(np.mean([m["n_mask_empty"] for m in mets])) if mets else 0.0,
+        "val_n_mask_seenZ": float(np.mean([m["n_mask_seenZ"] for m in mets])) if mets else 0.0,
+        "val_n_mask_unseenZ": float(np.mean([m["n_mask_unseenZ"] for m in mets])) if mets else 0.0,
+    }
 
     model.train()
-    return float(np.mean(losses)), float(np.mean(accs))
+    return out
 
 
 # -------------------------
@@ -382,19 +456,16 @@ def run_eval(
 def main() -> None:
     p = argparse.ArgumentParser()
 
-    # data / io
     p.add_argument("--data-dir", type=str, required=True)
     p.add_argument("--out-dir", type=str, default="runs/apt_mlm")
     p.add_argument("--exp-name", type=str, default="", help="default: timestamp")
 
-    # device / perf
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--preload-device", choices=["none", "cpu", "gpu"], default="gpu")
     p.add_argument("--pin-memory", action="store_true")
     p.add_argument("--amp", action="store_true")
     p.add_argument("--tf32", action="store_true")
 
-    # training
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=3e-4)
@@ -403,19 +474,15 @@ def main() -> None:
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=200)
 
-    # ckpt
     p.add_argument("--save-every", type=int, default=200)
     p.add_argument("--resume", type=str, default="", help="ckpt path or exp dir")
 
-    # MLM
     p.add_argument("--mask-prob", type=float, default=0.15)
 
-    # subset / debug
     p.add_argument("--overfit-n", type=int, default=0)
     p.add_argument("--max-train-samples", type=int, default=0)
     p.add_argument("--max-val-samples", type=int, default=0)
 
-    # model hyperparams
     p.add_argument("--d-model", type=int, default=256)
     p.add_argument("--nhead", type=int, default=8)
     p.add_argument("--num-layers", type=int, default=6)
@@ -427,18 +494,15 @@ def main() -> None:
 
     args = p.parse_args()
 
-    # ---- define exp_name FIRST (fixes your NameError) ----
     exp_name = args.exp_name.strip() or now_compact()
 
     base_out = Path(args.out_dir)
-    # avoid "runs/apt_mlm/apt_mlm/..."
     if base_out.name == "apt_mlm":
         exp_dir = base_out / exp_name
     else:
         exp_dir = base_out / "apt_mlm" / exp_name
     mkdir(exp_dir)
 
-    # save config
     save_json(exp_dir / "config.json", vars(args))
 
     device = resolve_device(args.device)
@@ -456,33 +520,28 @@ def main() -> None:
     PAD_Z = int(manifest["spec"]["special_tokens"]["PAD"][0])
     MASK_Z = int(manifest["spec"]["special_tokens"]["MASK"][0])
 
-    print("=== APT MLM (experiment-ready) ===")
+    print("=== APT MLM (experiment-ready, Step B metrics) ===")
     print(f"exp_dir={exp_dir}")
     print(f"device={device.type}  preload_device={args.preload_device}  N={N}  NMAX={NMAX}")
     print(f"PAD_Z={PAD_Z} MASK_Z={MASK_Z} mask_prob={args.mask_prob}")
 
-    # load npy (memmap)
     train_np = load_split_npy(data_dir, "train")
     val_np = load_split_npy(data_dir, "val")
 
-    # caps
     if args.max_train_samples and args.max_train_samples > 0:
         train_np = train_np[: int(args.max_train_samples)]
     if args.max_val_samples and args.max_val_samples > 0:
         val_np = val_np[: int(args.max_val_samples)]
 
-    # overfit
     if args.overfit_n and args.overfit_n > 0:
         n = int(args.overfit_n)
         train_np = train_np[:n]
         val_np = val_np[:n]
 
-    # convert torch
     copy_for_torch = args.preload_device in ("cpu", "gpu")
     train_all = np_to_torch_u8(train_np, copy=copy_for_torch)
     val_all = np_to_torch_u8(val_np, copy=copy_for_torch)
 
-    # preload
     if args.preload_device == "cpu":
         if args.pin_memory:
             train_all = train_all.pin_memory()
@@ -492,14 +551,10 @@ def main() -> None:
             raise RuntimeError("--preload-device gpu requires --device cuda")
         train_all = to_device_once(train_all, device)
         val_all = to_device_once(val_all, device)
-    else:
-        # none: keep CPU (and usually memmap-backed); avoid mutating base tensor
-        pass
 
     print(f"train_all: {tuple(train_all.shape)} dtype={train_all.dtype} device={train_all.device}")
     print(f"val_all  : {tuple(val_all.shape)} dtype={val_all.dtype} device={val_all.device}")
 
-    # model
     model_spec = APTModelSpec(
         d_model=int(args.d_model),
         nhead=int(args.nhead),
@@ -517,7 +572,6 @@ def main() -> None:
 
     amp_autocast, scaler = torch_amp_objects(device, enabled=bool(args.amp))
 
-    # resume
     step = 0
     start_epoch = 0
     best_val_loss = float("inf")
@@ -535,17 +589,6 @@ def main() -> None:
         step = int(ck.get("step", 0))
         start_epoch = int(ck.get("epoch", 0))
         best_val_loss = float(ck.get("best_val_loss", float("inf")))
-        # restore RNG if present
-        if "torch_rng_state" in ck:
-            try:
-                torch.random.set_rng_state(ck["torch_rng_state"])
-            except Exception:
-                pass
-        if device.type == "cuda" and "cuda_rng_state_all" in ck and ck["cuda_rng_state_all"] is not None:
-            try:
-                torch.cuda.random.set_rng_state_all(ck["cuda_rng_state_all"])
-            except Exception:
-                pass
         print(f"[resume] loaded {ckpt_path} step={step} epoch={start_epoch} best_val_loss={best_val_loss:.6f}")
 
     metrics_path = exp_dir / "metrics.jsonl"
@@ -553,11 +596,15 @@ def main() -> None:
         backup = exp_dir / f"metrics.jsonl.bak_{now_compact()}"
         os.replace(metrics_path, backup)
 
-    # mask RNG generator
     gen = torch.Generator(device=device)
     gen.manual_seed(int(args.seed) + 999)
 
     train_n = int(train_all.shape[0])
+
+    # seen-Z mask computed from train tokens
+    seen_z_mask = compute_seen_z_mask(train_all, pad_z=PAD_Z, z_vocab=model_spec.z_vocab, device=device)
+    seen_list = torch.where(seen_z_mask)[0].tolist()
+    print(f"seen Z in train (non-PAD): {seen_list}")
 
     def save_last(epoch_i: int):
         state = {
@@ -569,8 +616,6 @@ def main() -> None:
             "best_val_loss": float(best_val_loss),
             "model_spec": asdict(model_spec),
             "manifest_spec": manifest.get("spec", {}),
-            "torch_rng_state": torch.random.get_rng_state(),
-            "cuda_rng_state_all": torch.cuda.random.get_rng_state_all() if device.type == "cuda" else None,
         }
         save_checkpoint(exp_dir / "last.ckpt", state)
 
@@ -590,7 +635,6 @@ def main() -> None:
     for epoch_i in range(start_epoch, int(args.epochs)):
         model.train()
 
-        # shuffle indices each epoch
         if train_all.device.type == "cuda":
             idx = torch.randperm(train_n, device=device, generator=gen)
         else:
@@ -631,21 +675,25 @@ def main() -> None:
                 opt.step()
 
             if (step % int(args.log_every)) == 0:
-                acc = masked_accuracy(logits, labels_z)
+                m = masked_metrics(logits, labels_z, seen_z_mask=seen_z_mask)
                 rec = {
                     "time": time.time(),
                     "epoch": int(epoch_i),
                     "step": int(step),
                     "split": "train",
                     "loss": float(loss.item()),
-                    "masked_acc": float(acc),
                     "lr": float(opt.param_groups[0]["lr"]),
+                    **m,
                 }
-                print(f"epoch={epoch_i} step={step:6d} loss={rec['loss']:.4f} masked_acc={rec['masked_acc']:.4f}")
+                print(
+                    f"epoch={epoch_i} step={step:6d} loss={rec['loss']:.4f} "
+                    f"acc={rec['masked_acc']:.4f} real={rec['masked_acc_real']:.4f} empty={rec['masked_acc_empty']:.4f} "
+                    f"seen={rec['masked_acc_seenZ']:.4f} unseen={rec['masked_acc_unseenZ']:.4f}"
+                )
                 append_jsonl(metrics_path, rec)
 
             if int(args.eval_every) > 0 and step > 0 and (step % int(args.eval_every) == 0):
-                val_loss, val_acc = run_eval(
+                ev = run_eval(
                     model=model,
                     val_tokens=val_all,
                     pad_z=PAD_Z,
@@ -656,20 +704,24 @@ def main() -> None:
                     amp_autocast=amp_autocast,
                     amp_enabled=bool(args.amp),
                     rng=gen,
+                    seen_z_mask=seen_z_mask,
                 )
                 rec = {
                     "time": time.time(),
                     "epoch": int(epoch_i),
                     "step": int(step),
                     "split": "val",
-                    "val_loss": float(val_loss),
-                    "val_masked_acc": float(val_acc),
+                    **ev,
                 }
-                print(f"[eval] step={step:6d} val_loss={val_loss:.4f} val_masked_acc={val_acc:.4f}")
+                print(
+                    f"[eval] step={step:6d} val_loss={ev['val_loss']:.4f} "
+                    f"acc={ev['val_masked_acc']:.4f} real={ev['val_masked_acc_real']:.4f} empty={ev['val_masked_acc_empty']:.4f} "
+                    f"seen={ev['val_masked_acc_seenZ']:.4f} unseen={ev['val_masked_acc_unseenZ']:.4f}"
+                )
                 append_jsonl(metrics_path, rec)
 
-                if val_loss < best_val_loss:
-                    best_val_loss = float(val_loss)
+                if ev["val_loss"] < best_val_loss:
+                    best_val_loss = float(ev["val_loss"])
                     save_best(best_val_loss, epoch_i)
 
             if int(args.save_every) > 0 and step > 0 and (step % int(args.save_every) == 0):
@@ -677,11 +729,10 @@ def main() -> None:
 
             step += 1
 
-        # end epoch save
         save_last(epoch_i)
 
-    # final eval
-    val_loss, val_acc = run_eval(
+    # final eval (and update best here too)
+    ev = run_eval(
         model=model,
         val_tokens=val_all,
         pad_z=PAD_Z,
@@ -692,17 +743,27 @@ def main() -> None:
         amp_autocast=amp_autocast,
         amp_enabled=bool(args.amp),
         rng=gen,
+        seen_z_mask=seen_z_mask,
     )
+
+    if ev["val_loss"] < best_val_loss:
+        best_val_loss = float(ev["val_loss"])
+        save_best(best_val_loss, int(args.epochs))
+
     rec = {
         "time": time.time(),
         "epoch": int(args.epochs),
         "step": int(step),
         "split": "val_final",
-        "val_loss": float(val_loss),
-        "val_masked_acc": float(val_acc),
+        **ev,
         "best_val_loss": float(best_val_loss),
     }
-    print(f"[final eval] val_loss={val_loss:.4f} val_masked_acc={val_acc:.4f} best_val_loss={best_val_loss:.4f}")
+    print(
+        f"[final eval] val_loss={ev['val_loss']:.4f} "
+        f"acc={ev['val_masked_acc']:.4f} real={ev['val_masked_acc_real']:.4f} empty={ev['val_masked_acc_empty']:.4f} "
+        f"seen={ev['val_masked_acc_seenZ']:.4f} unseen={ev['val_masked_acc_unseenZ']:.4f} "
+        f"best_val_loss={best_val_loss:.4f}"
+    )
     append_jsonl(metrics_path, rec)
 
     save_last(int(args.epochs))

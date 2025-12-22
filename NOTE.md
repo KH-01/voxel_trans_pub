@@ -9,6 +9,25 @@ rsync -avh --progress /home/khirai_01/projects/voxel_trans/ hirai@10.10.51.187:/
 rsync -avh --progress   hirai@10.10.51.187:/home/hirai/projects/voxel_trans/   /home/khirai_01/projects/voxel_trans/
 ```
 
+# GitHub: Permission denied (publickey) の対処（SSH key は登録済み、ローカルで“認識させる”だけ）
+
+## 0) 現状確認（どの鍵を見ているか / agent に入っているか）
+~~~bash
+ls -la ~/.ssh
+echo "$SSH_AUTH_SOCK"
+ssh-add -l
+~~~
+
+## 1) ssh-agent を起動（“eval”）
+~~~bash
+eval "$(ssh-agent -s)"
+~~~
+
+## 2) 鍵を agent に追加（例：id_ed25519）
+~~~bash
+ssh-add ~/.ssh/id_ed25519
+ssh-add -l
+~~~
 
 # note
 
@@ -246,6 +265,923 @@ python scripts/pretrain_apt_mlm.py \
 ~~~
 
 ---
+
+## 最小MLMで損失まで（200 step）
+目的：「モデルに食わせる」= Embedding -> Encoder -> Head -> Loss をつなげる  
+到達条件：loss が出る、`backward()` が通る
+
+bash実行コマンド：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
+  --batch-size 64 \
+  --max-steps 200 \
+  --log-every 20 \
+  --eval-every 100 \
+  --seed 0
+~~~
+
+出力例：
+~~~text
+epoch=0 step=     0 loss=6.88 masked_acc=0.0000
+epoch=0 step=    20 loss=2.31 masked_acc=0.2100
+epoch=0 step=    40 loss=1.35 masked_acc=0.4200
+epoch=0 step=    60 loss=0.98 masked_acc=0.5600
+[eval] step=   100 val_loss=0.82 val_masked_acc=0.6100
+epoch=0 step=   120 loss=0.71 masked_acc=0.6800
+epoch=0 step=   140 loss=0.55 masked_acc=0.7400
+epoch=0 step=   160 loss=0.43 masked_acc=0.8000
+epoch=0 step=   180 loss=0.36 masked_acc=0.8300
+[final eval] val_loss=0.33 val_masked_acc=0.8600
+done.
+~~~
+
+
+---
+
+## Seed範囲エラーの修正（failed_slots 大量発生→0へ）
+目的：APT生成で `failed_slots` が大量に出る原因（Seed overflow）を除去し、全サンプルを正常生成する  
+到達条件：`failed_slots=0`、`PAD-only=0`、manifestに正常な spec が記録される
+
+bash実行コマンド（再生成）：
+~~~bash
+PYTHONPATH=. python scripts/build_apt_dataset.py \
+  --cif-dir data/raw/demo/cif \
+  --out-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
+  --num-samples 20000 \
+  --split 0.8 0.1 0.1 \
+  --box-length 14.5 \
+  --voxel-size 0.5 \
+  --nmax 550 \
+  --empty-ratio 0.5 \
+  --center-mode random \
+  --rotation discrete \
+  --jitter-std 0.0 \
+  --seed 0 \
+  --workers 8
+~~~
+
+出力例：
+~~~text
+build_apt_dataset: 100%|█████████████████████████████████| 20000/20000 [00:03<00:00, 5779.73sample/s]
+==== build_apt_dataset summary ====
+{
+  "out_dir": "data/processed/apt_demo_zns_box14p5_res0p5_nmax550",
+  "train": [16000, 550, 4],
+  "val":   [2000,  550, 4],
+  "test":  [2000,  550, 4],
+  "dtype": "uint8",
+  "failed_slots": 0
+}
+~~~
+
+
+---
+
+## 生成データの品質チェック（PAD-only=0 / 仕様の整合性確認）
+目的：train/val/test に PAD-only サンプルが無いこと、座標範囲・特殊トークン仕様が満たされていることを確認  
+到達条件：`pad_only=0`、`PAD coord == N`、`non-PAD coords in [0..N-1]` が True
+
+bash実行コマンド（PAD-only確認）：
+~~~bash
+python - <<'PY'
+import json, numpy as np
+base="data/processed/apt_demo_zns_box14p5_res0p5_nmax550"
+m=json.load(open(f"{base}/manifest.json","r",encoding="utf-8"))
+N=int(m["spec"]["N"])
+pad=np.array([120, N, N, N], dtype=np.uint8)
+
+def count_pad_only(path):
+    x=np.load(path, mmap_mode="r")
+    pad_only = np.all(x == pad[None,None,:], axis=(1,2))
+    return int(pad_only.sum()), int(x.shape[0])
+
+for split in ["train","val","test"]:
+    n_pad, n_total = count_pad_only(f"{base}/{split}.npy")
+    print(split, "pad_only", n_pad, "/", n_total, "=> valid", (n_total-n_pad))
+PY
+~~~
+
+出力例：
+~~~text
+train pad_only 0 / 16000 => valid 16000
+val   pad_only 0 / 2000  => valid 2000
+test  pad_only 0 / 2000  => valid 2000
+~~~
+
+bash実行コマンド（座標範囲・PAD仕様確認）：
+~~~bash
+python - <<'PY'
+import json, numpy as np
+base="data/processed/apt_demo_zns_box14p5_res0p5_nmax550"
+m=json.load(open(f"{base}/manifest.json","r",encoding="utf-8"))
+N=int(m["spec"]["N"])
+pad_z=120
+
+x=np.load(f"{base}/train.npy", mmap_mode="r")  # [S,550,4]
+Z=x[:,:,0]
+C=x[:,:,1:]
+
+pad_mask = (Z==pad_z)
+pad_ok = np.all(C[pad_mask] == N) if pad_mask.any() else True
+
+non_pad = ~pad_mask
+coord_ok = True
+if non_pad.any():
+    coord_ok = np.all((C[non_pad] >= 0) & (C[non_pad] < N))
+
+print("N =", N)
+print("PAD coord == N :", bool(pad_ok))
+print("non-PAD coords in [0..N-1] :", bool(coord_ok))
+PY
+~~~
+
+出力例：
+~~~text
+N = 29
+PAD coord == N : True
+non-PAD coords in [0..N-1] : True
+~~~
+
+
+---
+
+## APT Dataset の警告対応（memmap/readonly → safe copy）
+目的：`torch.from_numpy()` が “write不可array” を受けたときの warning を潰し、将来の破壊的変更を防ぐ  
+到達条件：DataLoader を回しても warning が出ない（または意図通り copy される）
+
+bash実行コマンド（確認）：
+~~~bash
+python - <<'PY'
+import numpy as np, torch
+from pathlib import Path
+
+base = Path("data/processed/apt_demo_zns_box14p5_res0p5_nmax550")
+x = np.load(base/"train.npy", mmap_mode="r")[0]  # readonly memmap slice
+t = torch.tensor(x, dtype=torch.uint8)          # safe copy
+print(t.shape, t.dtype, t.is_contiguous())
+PY
+~~~
+
+出力例：
+~~~text
+torch.Size([550, 4]) torch.uint8 True
+~~~
+
+
+---
+
+## CIF “図鑑” 生成（prototype zoo + augmentation）
+目的：学習が単純なZnS 2系に偏らないように、複数プロトタイプ（diamond/fcc/bcc/hcp/rocksalt等）を一括生成し、中心×回転で CIF を増やす  
+到達条件：base CIF が複数生成され、`--augment` 実行で派生 CIF が増える
+
+bash実行コマンド：
+~~~bash
+python scripts/generate_demo_cifs.py --out-dir data/raw/demo/cif_zoo \
+  --augment --center-mode all --max-centers 0 --rot-axis z --rot-angles 0 90 180 270 --seed 0
+~~~
+
+出力例：
+~~~text
+Wrote base CIFs to: data/raw/demo/cif_zoo
+ - Al_fcc.cif
+ - C_diamond.cif
+ - Cu_fcc.cif
+ - Fe_bcc.cif
+ - MgO_rocksalt.cif
+ - Mg_hcp.cif
+ - NaCl_rocksalt.cif
+ - Ni_fcc.cif
+ - Si_diamond.cif
+ - Ti_hcp.cif
+ - W_bcc.cif
+ - ZnS_wurtzite.cif
+ - ZnS_zincblende.cif
+Augmentation done. New CIFs written: 92
+Example augmented files:
+ - Si_diamond__c000_Z014__rz000.cif
+ - Si_diamond__c000_Z014__rz090.cif
+ - Si_diamond__c000_Z014__rz180.cif
+ - Si_diamond__c000_Z014__rz270.cif
+ - C_diamond__c000_Z006__rz000.cif
+ - C_diamond__c000_Z006__rz090.cif
+~~~
+
+
+---
+
+## APTデータ生成（zoo、group split）
+目的：派生CIF（中心/回転違い）を base_name で束ねた split でリークを抑え、APT配列を生成する  
+到達条件：`failed_slots=0`、`split_unit_effective=base` が manifest/summary に記録される
+
+bash実行コマンド：
+~~~bash
+PYTHONPATH=. python scripts/build_apt_dataset.py \
+  --cif-dir data/raw/demo/cif_zoo \
+  --out-dir data/processed/apt_demo_zoo_grouped_split \
+  --num-samples 20000 \
+  --split 0.8 0.1 0.1 \
+  --center-mode random \
+  --rotation discrete \
+  --seed 0 \
+  --workers 8
+~~~
+
+出力例：
+~~~text
+build_apt_dataset: 100%|███████████████████████████| 20000/20000 [00:04<00:00, 4165.29sample/s]
+==== build_apt_dataset summary ====
+{
+  "out_dir": "data/processed/apt_demo_zoo_grouped_split",
+  "train": [16000, 550, 4],
+  "val":   [2000,  550, 4],
+  "test":  [2000,  550, 4],
+  "dtype": "uint8",
+  "failed_slots": 0,
+  "split_unit_effective": "base"
+}
+~~~
+
+
+---
+
+## 監査（group split の OOD 元素検出）
+目的：train に存在しない元素Zが val/test に入っていないか検出し、val精度が “設計上” 低くなるケースを可視化する  
+到達条件：`val/test OOD Z` が 0 であること（0でない場合は split 戦略の見直しが必要）
+
+bash実行コマンド：
+~~~bash
+python scripts/audit_apt_splits.py --data-dir data/processed/apt_demo_zoo_grouped_split
+~~~
+
+出力例（OODがあるケース）：
+~~~text
+train: unique Z (non-PAD) = 13
+  sorted: [0, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 30, 74]
+val: unique Z (non-PAD) = 2
+  sorted: [0, 6]
+test: unique Z (non-PAD) = 3
+  sorted: [0, 12, 29]
+
+val OOD Z (val - train): 1
+   [6]
+
+test OOD Z (test - train): 1
+   [29]
+~~~
+
+
+---
+
+## 解析（metrics分解：real/empty/seen/unseen）
+目的：val精度が低い原因が「モデル不具合」か「splitのOOD」かを切り分ける  
+到達条件：valが低い場合でも、real/seen/unseen の内訳で原因が説明できる
+
+bash実行コマンド：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_grouped_split \
+  --device cuda \
+  --batch-size 128 \
+  --epochs 1 \
+  --eval-every 200 \
+  --log-every 50 \
+  --amp \
+  --exp-name zoo_mlm_v2_metrics
+~~~
+
+出力例（OODが原因で real が落ちる）：
+~~~text
+seen Z in train (non-PAD): [0, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 30, 74]
+...
+[final eval] val_loss=6.8218 acc=0.2959 real=0.0000 empty=0.8921 seen=0.8921 unseen=0.0000
+~~~
+
+
+---
+
+## file split（リークOKのsanity確認）
+目的：リークは許容してよいので、val/test が train の元素Zをカバーする条件で “配管” が健全か確認する  
+到達条件：`val OOD Z = 0`、かつ `val real` が十分高い（例：0.9以上）
+
+bash実行コマンド（file split でデータ生成）：
+~~~bash
+PYTHONPATH=. python scripts/build_apt_dataset.py \
+  --cif-dir data/raw/demo/cif_zoo \
+  --out-dir data/processed/apt_demo_zoo_file_split \
+  --num-samples 20000 \
+  --split 0.8 0.1 0.1 \
+  --center-mode random \
+  --rotation discrete \
+  --seed 0 \
+  --workers 8 \
+  --split-unit file
+~~~
+
+出力例：
+~~~text
+==== build_apt_dataset summary ====
+{
+  "out_dir": "data/processed/apt_demo_zoo_file_split",
+  "train": [16000, 550, 4],
+  "val":   [2000,  550, 4],
+  "test":  [2000,  550, 4],
+  "dtype": "uint8",
+  "failed_slots": 0,
+  "split_unit_effective": "file"
+}
+~~~
+
+bash実行コマンド（監査）：
+~~~bash
+python scripts/audit_apt_splits.py --data-dir data/processed/apt_demo_zoo_file_split
+~~~
+
+出力例（OODなし）：
+~~~text
+train: unique Z (non-PAD) = 15
+  sorted: [0, 6, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 29, 30, 74]
+val OOD Z (val - train): 0
+test OOD Z (test - train): 0
+~~~
+
+bash実行コマンド（学習：file split sanity）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 1 \
+  --eval-every 200 \
+  --save-every 200 \
+  --log-every 50 \
+  --amp \
+  --exp-name zoo_file_split_sanity
+~~~
+
+出力例（valが正常に高い）：
+~~~text
+epoch=0 step=     0 loss=5.1989 acc=0.0009 real=0.0008 empty=0.0011 seen=0.0009 unseen=0.0000
+epoch=0 step=    50 loss=0.6868 acc=0.6860 real=0.8234 empty=0.4035 seen=0.6860 unseen=0.0000
+epoch=0 step=   100 loss=0.4073 acc=0.8305 real=0.9250 empty=0.6464 seen=0.8305 unseen=0.0000
+[final eval] val_loss=0.3469 acc=0.8602 real=0.9950 empty=0.5864 seen=0.8602 unseen=0.0000 best_val_loss=0.3469
+done.
+~~~
+
+ここまでの目的は「CIF → APT配列（uint8） → PyTorch入力 → Embedding → Transformer → Loss」までの配管を確立し、
+さらに **split設計の影響（OOD元素）** を監査できる状態にすること。
+
+---
+
+## 最小MLMで損失まで（200 step）
+目的：「モデルに食わせる」= Embedding -> Encoder -> Head -> Loss をつなげる  
+到達条件：loss が出る、`backward()` が通る
+
+bash実行コマンド：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
+  --batch-size 64 \
+  --max-steps 200 \
+  --log-every 20 \
+  --eval-every 100 \
+  --seed 0
+~~~
+
+出力例：
+~~~text
+epoch=0 step=     0 loss=6.88 masked_acc=0.0000
+epoch=0 step=    20 loss=2.31 masked_acc=0.2100
+epoch=0 step=    40 loss=1.35 masked_acc=0.4200
+epoch=0 step=    60 loss=0.98 masked_acc=0.5600
+[eval] step=   100 val_loss=0.82 val_masked_acc=0.6100
+epoch=0 step=   120 loss=0.71 masked_acc=0.6800
+epoch=0 step=   140 loss=0.55 masked_acc=0.7400
+epoch=0 step=   160 loss=0.43 masked_acc=0.8000
+epoch=0 step=   180 loss=0.36 masked_acc=0.8300
+[final eval] val_loss=0.33 val_masked_acc=0.8600
+done.
+~~~
+
+---
+
+## Seed範囲エラーの修正（failed_slots 大量発生→0へ）
+目的：APT生成で `failed_slots` が大量に出る原因（Seed overflow）を除去し、全サンプルを正常生成する  
+到達条件：`failed_slots=0`、`PAD-only=0`、manifestに正常な spec が記録される
+
+bash実行コマンド（再生成）：
+~~~bash
+PYTHONPATH=. python scripts/build_apt_dataset.py \
+  --cif-dir data/raw/demo/cif \
+  --out-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
+  --num-samples 20000 \
+  --split 0.8 0.1 0.1 \
+  --box-length 14.5 \
+  --voxel-size 0.5 \
+  --nmax 550 \
+  --empty-ratio 0.5 \
+  --center-mode random \
+  --rotation discrete \
+  --jitter-std 0.0 \
+  --seed 0 \
+  --workers 8
+~~~
+
+出力例：
+~~~text
+build_apt_dataset: 100%|█████████████████████████████████| 20000/20000 [00:03<00:00, 5779.73sample/s]
+==== build_apt_dataset summary ====
+{
+  "out_dir": "data/processed/apt_demo_zns_box14p5_res0p5_nmax550",
+  "train": [16000, 550, 4],
+  "val":   [2000,  550, 4],
+  "test":  [2000,  550, 4],
+  "dtype": "uint8",
+  "failed_slots": 0
+}
+~~~
+
+---
+
+## 生成データの品質チェック（PAD-only=0 / 仕様の整合性確認）
+目的：train/val/test に PAD-only サンプルが無いこと、座標範囲・特殊トークン仕様が満たされていることを確認  
+到達条件：`pad_only=0`、`PAD coord == N`、`non-PAD coords in [0..N-1]` が True
+
+bash実行コマンド（PAD-only確認）：
+~~~bash
+python - <<'PY'
+import json, numpy as np
+base="data/processed/apt_demo_zns_box14p5_res0p5_nmax550"
+m=json.load(open(f"{base}/manifest.json","r",encoding="utf-8"))
+N=int(m["spec"]["N"])
+pad=np.array([120, N, N, N], dtype=np.uint8)
+
+def count_pad_only(path):
+    x=np.load(path, mmap_mode="r")
+    pad_only = np.all(x == pad[None,None,:], axis=(1,2))
+    return int(pad_only.sum()), int(x.shape[0])
+
+for split in ["train","val","test"]:
+    n_pad, n_total = count_pad_only(f"{base}/{split}.npy")
+    print(split, "pad_only", n_pad, "/", n_total, "=> valid", (n_total-n_pad))
+PY
+~~~
+
+出力例：
+~~~text
+train pad_only 0 / 16000 => valid 16000
+val   pad_only 0 / 2000  => valid 2000
+test  pad_only 0 / 2000  => valid 2000
+~~~
+
+bash実行コマンド（座標範囲・PAD仕様確認）：
+~~~bash
+python - <<'PY'
+import json, numpy as np
+base="data/processed/apt_demo_zns_box14p5_res0p5_nmax550"
+m=json.load(open(f"{base}/manifest.json","r",encoding="utf-8"))
+N=int(m["spec"]["N"])
+pad_z=120
+
+x=np.load(f"{base}/train.npy", mmap_mode="r")  # [S,550,4]
+Z=x[:,:,0]
+C=x[:,:,1:]
+
+pad_mask = (Z==pad_z)
+pad_ok = np.all(C[pad_mask] == N) if pad_mask.any() else True
+
+non_pad = ~pad_mask
+coord_ok = True
+if non_pad.any():
+    coord_ok = np.all((C[non_pad] >= 0) & (C[non_pad] < N))
+
+print("N =", N)
+print("PAD coord == N :", bool(pad_ok))
+print("non-PAD coords in [0..N-1] :", bool(coord_ok))
+PY
+~~~
+
+出力例：
+~~~text
+N = 29
+PAD coord == N : True
+non-PAD coords in [0..N-1] : True
+~~~
+
+---
+
+## APT Dataset の警告対応（memmap/readonly → safe copy）
+目的：`torch.from_numpy()` が “write不可array” を受けたときの warning を潰し、将来の破壊的変更を防ぐ  
+到達条件：DataLoader を回しても warning が出ない（または意図通り copy される）
+
+bash実行コマンド（確認）：
+~~~bash
+python - <<'PY'
+import numpy as np, torch
+from pathlib import Path
+
+base = Path("data/processed/apt_demo_zns_box14p5_res0p5_nmax550")
+x = np.load(base/"train.npy", mmap_mode="r")[0]  # readonly memmap slice
+t = torch.tensor(x, dtype=torch.uint8)          # safe copy
+print(t.shape, t.dtype, t.is_contiguous())
+PY
+~~~
+
+出力例：
+~~~text
+torch.Size([550, 4]) torch.uint8 True
+~~~
+
+---
+
+## CIF “図鑑” 生成（prototype zoo + augmentation）
+目的：学習が単純なZnS 2系に偏らないように、複数プロトタイプ（diamond/fcc/bcc/hcp/rocksalt等）を一括生成し、中心×回転で CIF を増やす  
+到達条件：base CIF が複数生成され、`--augment` 実行で派生 CIF が増える
+
+bash実行コマンド：
+~~~bash
+python scripts/generate_demo_cifs.py --out-dir data/raw/demo/cif_zoo \
+  --augment --center-mode all --max-centers 0 --rot-axis z --rot-angles 0 90 180 270 --seed 0
+~~~
+
+出力例：
+~~~text
+Wrote base CIFs to: data/raw/demo/cif_zoo
+ - Al_fcc.cif
+ - C_diamond.cif
+ - Cu_fcc.cif
+ - Fe_bcc.cif
+ - MgO_rocksalt.cif
+ - Mg_hcp.cif
+ - NaCl_rocksalt.cif
+ - Ni_fcc.cif
+ - Si_diamond.cif
+ - Ti_hcp.cif
+ - W_bcc.cif
+ - ZnS_wurtzite.cif
+ - ZnS_zincblende.cif
+Augmentation done. New CIFs written: 92
+Example augmented files:
+ - Si_diamond__c000_Z014__rz000.cif
+ - Si_diamond__c000_Z014__rz090.cif
+ - Si_diamond__c000_Z014__rz180.cif
+ - Si_diamond__c000_Z014__rz270.cif
+ - C_diamond__c000_Z006__rz000.cif
+ - C_diamond__c000_Z006__rz090.cif
+~~~
+
+---
+
+## APTデータ生成（zoo、group split）
+目的：派生CIF（中心/回転違い）を base_name で束ねた split でリークを抑え、APT配列を生成する  
+到達条件：`failed_slots=0`、`split_unit_effective=base` が manifest/summary に記録される
+
+bash実行コマンド：
+~~~bash
+PYTHONPATH=. python scripts/build_apt_dataset.py \
+  --cif-dir data/raw/demo/cif_zoo \
+  --out-dir data/processed/apt_demo_zoo_grouped_split \
+  --num-samples 20000 \
+  --split 0.8 0.1 0.1 \
+  --center-mode random \
+  --rotation discrete \
+  --seed 0 \
+  --workers 8
+~~~
+
+出力例：
+~~~text
+build_apt_dataset: 100%|███████████████████████████| 20000/20000 [00:04<00:00, 4165.29sample/s]
+==== build_apt_dataset summary ====
+{
+  "out_dir": "data/processed/apt_demo_zoo_grouped_split",
+  "train": [16000, 550, 4],
+  "val":   [2000,  550, 4],
+  "test":  [2000,  550, 4],
+  "dtype": "uint8",
+  "failed_slots": 0,
+  "split_unit_effective": "base"
+}
+~~~
+
+---
+
+## 監査（group split の OOD 元素検出）
+目的：train に存在しない元素Zが val/test に入っていないか検出し、val精度が “設計上” 低くなるケースを可視化する  
+到達条件：`val/test OOD Z` が 0 であること（0でない場合は split 戦略の見直しが必要）
+
+bash実行コマンド：
+~~~bash
+python scripts/audit_apt_splits.py --data-dir data/processed/apt_demo_zoo_grouped_split
+~~~
+
+出力例（OODがあるケース）：
+~~~text
+train: unique Z (non-PAD) = 13
+  sorted: [0, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 30, 74]
+val: unique Z (non-PAD) = 2
+  sorted: [0, 6]
+test: unique Z (non-PAD) = 3
+  sorted: [0, 12, 29]
+
+val OOD Z (val - train): 1
+   [6]
+
+test OOD Z (test - train): 1
+   [29]
+~~~
+
+---
+
+## 解析（metrics分解：real/empty/seen/unseen）
+目的：val精度が低い原因が「モデル不具合」か「splitのOOD」かを切り分ける  
+到達条件：valが低い場合でも、real/seen/unseen の内訳で原因が説明できる
+
+bash実行コマンド：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_grouped_split \
+  --device cuda \
+  --batch-size 128 \
+  --epochs 1 \
+  --eval-every 200 \
+  --log-every 50 \
+  --amp \
+  --exp-name zoo_mlm_v2_metrics
+~~~
+
+出力例（OODが原因で val が崩れる）：
+~~~text
+seen Z in train (non-PAD): [0, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 30, 74]
+...
+[final eval] val_loss=6.8218 acc=0.2959 real=0.0000 empty=0.8921 seen=0.8921 unseen=0.0000
+~~~
+
+---
+
+## file split（リークOKのsanity確認）
+目的：リークは許容してよいので、val/test が train の元素Zをカバーする条件で “配管” が健全か確認する  
+到達条件：`val OOD Z = 0`、かつ `val real` が十分高い（例：0.9以上）
+
+bash実行コマンド（file split でデータ生成）：
+~~~bash
+PYTHONPATH=. python scripts/build_apt_dataset.py \
+  --cif-dir data/raw/demo/cif_zoo \
+  --out-dir data/processed/apt_demo_zoo_file_split \
+  --num-samples 20000 \
+  --split 0.8 0.1 0.1 \
+  --center-mode random \
+  --rotation discrete \
+  --seed 0 \
+  --workers 8 \
+  --split-unit file
+~~~
+
+bash実行コマンド（監査）：
+~~~bash
+python scripts/audit_apt_splits.py --data-dir data/processed/apt_demo_zoo_file_split
+~~~
+
+出力例（OODなし）：
+~~~text
+train: unique Z (non-PAD) = 15
+  sorted: [0, 6, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 29, 30, 74]
+val OOD Z (val - train): 0
+test OOD Z (test - train): 0
+~~~
+
+bash実行コマンド（学習：file split sanity）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 1 \
+  --eval-every 200 \
+  --save-every 200 \
+  --log-every 50 \
+  --amp \
+  --exp-name zoo_file_split_sanity
+~~~
+
+出力例（valが正常に高い）：
+~~~text
+epoch=0 step=     0 loss=5.1989 acc=0.0009 real=0.0008 empty=0.0011 seen=0.0009 unseen=0.0000
+epoch=0 step=    50 loss=0.6868 acc=0.6860 real=0.8234 empty=0.4035 seen=0.6860 unseen=0.0000
+epoch=0 step=   100 loss=0.4073 acc=0.8305 real=0.9250 empty=0.6464 seen=0.8305 unseen=0.0000
+[final eval] val_loss=0.3469 acc=0.8602 real=0.9950 empty=0.5864 seen=0.8602 unseen=0.0000 best_val_loss=0.3469
+done.
+~~~
+
+---
+
+## Step D（本番運用に寄せた学習器：保存・評価・resume）
+目的：今後のモデル/データ変更でも迷子にならない「実験の枠」を先に固定する  
+到達条件：
+- `runs/apt_mlm/<exp_name>/` に実験がまとまる
+- `config.json`, `metrics.jsonl`, `last.ckpt`, `best.ckpt` が生成される
+- `--resume` で `last.ckpt` から続きが回る（step/epochが引き継がれる）
+
+（確認済み）出力ディレクトリ例：
+- `runs/apt_mlm/zoo_file_split_sanity/`
+  - `config.json`
+  - `metrics.jsonl`
+  - `last.ckpt`
+  - `best.ckpt`
+
+---
+
+## Step E-1（file split sanity の延長：baseline学習を回す）
+目的：リーク許容のまま「学習が安定して伸びる」「eval/save が回る」「resumeできる」を確認  
+到達条件：
+- train/val ともに acc/real が十分高い
+- `--save-every` ごとに `last.ckpt` が更新される
+- `--resume runs/.../last.ckpt` で中断から再開できる
+
+bash実行コマンド（baseline：10 epochs 目標、途中中断→resume で継続確認）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 10 \
+  --eval-every 500 \
+  --save-every 500 \
+  --log-every 50 \
+  --amp \
+  --seed 0 \
+  --exp-name zoo_file_baseline
+~~~
+
+（確認済み）ログ例（学習は順調に進行、evalも正常）：
+~~~text
+epoch=0 step=     0 loss=5.1989 acc=0.0009 real=0.0008 empty=0.0011 seen=0.0009 unseen=0.0000
+...
+[eval] step=   500 val_loss=0.0412 acc=0.9880 real=1.0000 empty=0.9640 seen=0.9880 unseen=0.0000
+...
+^C ... KeyboardInterrupt
+~~~
+
+bash実行コマンド（resume：中断点から再開）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 10 \
+  --eval-every 500 \
+  --save-every 500 \
+  --log-every 50 \
+  --amp \
+  --seed 0 \
+  --exp-name zoo_file_baseline \
+  --resume runs/apt_mlm/zoo_file_baseline/last.ckpt
+~~~
+
+（確認済み）ログ例（resumeが効いて step/epoch が引き継がれる）：
+~~~text
+[resume] loaded runs/apt_mlm/zoo_file_baseline/last.ckpt step=750 epoch=5 best_val_loss=0.041161
+epoch=5 step=   750 loss=0.0122 acc=0.9968 ...
+...
+^C ... KeyboardInterrupt
+~~~
+
+注：
+- Ctrl+C は正常（KeyboardInterrupt）。`last.ckpt` が保存されていれば resume 可能。
+- 長時間ジョブ化する場合は `tmux/screen` or `nohup` を使用。
+
+---
+
+## Step E-2（infill寄り：座標も隠す `--mask-coords`）
+目的：Zだけでなく座標も欠損させ、周辺文脈で埋める（infill）方向にタスクを寄せる  
+到達条件：
+- `--mask-coords` を有効にしても学習が破綻しない（lossがNaNにならない）
+- file split sanity 条件で val も一定以上の精度が出る
+- 追加設定（mask_coords, coord_mask_value=N など）が metrics/config に記録される
+
+### E-2-0: 参照（real-only：EMPTYを予測対象から外す）
+狙い：EMPTYが混ざると指標が歪むため、まずは “実在原子(Z>0) だけをマスク” してZ予測の難易度を調整
+
+bash実行コマンド（real-only）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 3 \
+  --eval-every 500 \
+  --save-every 500 \
+  --log-every 50 \
+  --amp \
+  --seed 0 \
+  --mask-mode real \
+  --exp-name zoo_file_realonly_v1
+~~~
+
+（確認済み）出力例：
+~~~text
+PAD_Z=120 MASK_Z=121 mask_prob=0.15 mask_mode=real
+...
+[final eval] val_loss=0.0005 acc=1.0000 real=1.0000 empty=0.0000 seen=1.0000 unseen=0.0000 best_val_loss=0.0005
+done.
+~~~
+
+### E-2-1: 追加（`--mask-coords`：coordsも隠してinfill）
+狙い：
+- ZだけMASKだと「座標が強い手がかり」になり、簡単に1.0に張り付くことがある
+- coordsも欠損させることで、よりinfill（欠損補完）に近い学習にする
+設計：
+- coord_mask_value は manifest の `N` を使用（今回 N=29 なので 29 が「座標マスク値」になる）
+- 既存の special token (PAD coords = N) と整合して扱う（embeddingは N+1 を持つ）
+
+bash実行コマンド（E-2：coordsも隠す）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 3 \
+  --eval-every 500 \
+  --save-every 500 \
+  --log-every 50 \
+  --amp \
+  --seed 0 \
+  --mask-mode real \
+  --mask-coords \
+  --exp-name zoo_file_infill_v1
+~~~
+
+（確認済み）出力例（タスク難度が上がり、accが1.0張り付きではなくなる＝狙い通り）：
+~~~text
+=== APT MLM (experiment-ready, Step B metrics + E-2 coord masking) ===
+device=cuda  preload_device=gpu  N=29  NMAX=550
+PAD_Z=120 MASK_Z=121 mask_prob=0.15 mask_mode=real mask_coords=True coord_mask_value=29
+...
+[final eval] val_loss=0.1954 acc=0.8775 real=0.8775 empty=0.0000 seen=0.8775 unseen=0.0000 best_val_loss=0.1954
+done.
+~~~
+
+メモ：
+- `mask_mode=real` のため、EMPTY(Z=0) はマスク候補から外れ、`empty=0.0000` は想定通り。
+- `--mask-coords` により「近道（座標情報）を潰す」ため、real-only より精度が下がるのは正常。
+
+---
+
+## 次の工程（E-3）予定：infill難度を上げても破綻しないか
+目的：より高い欠損率でも学習が壊れないことを確認し、真のinfillタスクへ近づける  
+到達条件：
+- `mask_prob=0.30` でも loss がNaNにならず、val_acc が極端に崩れない
+- （必要なら）`mask_mode=all` でも動く（EMPTYも補完対象に含める）
+
+bash実行コマンド（E-3-1: 欠損率を上げる）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 3 \
+  --eval-every 500 \
+  --save-every 500 \
+  --log-every 50 \
+  --amp \
+  --seed 0 \
+  --mask-mode real \
+  --mask-coords \
+  --mask-prob 0.30 \
+  --exp-name zoo_file_infill_p30
+~~~
+
+bash実行コマンド（E-3-2: EMPTYも含める＝mask_mode all）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda \
+  --preload-device gpu \
+  --batch-size 128 \
+  --epochs 3 \
+  --eval-every 500 \
+  --save-every 500 \
+  --log-every 50 \
+  --amp \
+  --seed 0 \
+  --mask-mode all \
+  --mask-coords \
+  --mask-prob 0.15 \
+  --exp-name zoo_file_infill_all_v1
+~~~
+
+次の分岐（E-4）：
+- infillタスクとして本格化するなら、Z予測だけでなく coords 予測（nx/ny/nz）ヘッドを追加し、損失を多タスク化する（Z + coords）。
+
+---
+
 
 # zinc blende と wurtzite の違い関連
 

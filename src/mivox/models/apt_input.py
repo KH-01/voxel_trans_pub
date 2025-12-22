@@ -1,135 +1,110 @@
+# -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from typing import Optional, Tuple, Union
+from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.nn as nn
 
 
+@dataclass(frozen=True)
+class APTVocabSpec:
+    pad_z: int = 120
+    mask_z: int = 121
+    empty_z: int = 0
+
+
 class CrystalPositionalEmbedding(nn.Module):
     """
-    Position embedding for (nx, ny, nz).
-
-    Spec alignment:
-      - grid_size = N = int(round(L/Box))
-      - coordinate indices are in [0..N-1]
-      - PAD/MASK coordinate index is N (i.e., grid_size)
-      - therefore vocab_size = N + 1, padding_idx = N
-
-    Implementation:
-      - embed x/y/z separately
-      - concat -> Linear -> (optional LN/GELU) -> d_model
+    Learned embedding for discrete 3D grid coordinates (nx, ny, nz).
+    Sum of x/y/z embeddings. Coordinate vocab size: N+1 (includes PAD coord == N).
     """
 
-    def __init__(self, grid_size: int, d_model: int = 256, coord_embed_dim: int = 64) -> None:
+    def __init__(self, grid_size: int, d_model: int) -> None:
         super().__init__()
         if grid_size <= 0:
-            raise ValueError("grid_size must be > 0")
-
+            raise ValueError(f"grid_size must be positive. got {grid_size}")
         self.grid_size = int(grid_size)
-        self.padding_idx = int(grid_size)
-        vocab_size = int(grid_size) + 1  # includes padding index N
+        self.d_model = int(d_model)
 
-        self.emb_x = nn.Embedding(vocab_size, coord_embed_dim, padding_idx=self.padding_idx)
-        self.emb_y = nn.Embedding(vocab_size, coord_embed_dim, padding_idx=self.padding_idx)
-        self.emb_z = nn.Embedding(vocab_size, coord_embed_dim, padding_idx=self.padding_idx)
+        self.coord_vocab_size = self.grid_size + 1
+        self.coord_pad_idx = self.grid_size  # PAD coordinate == N
 
-        self.proj = nn.Sequential(
-            nn.Linear(coord_embed_dim * 3, d_model),
-            nn.LayerNorm(d_model),
-            nn.GELU(),
-        )
+        self.x_emb = nn.Embedding(self.coord_vocab_size, self.d_model, padding_idx=self.coord_pad_idx)
+        self.y_emb = nn.Embedding(self.coord_vocab_size, self.d_model, padding_idx=self.coord_pad_idx)
+        self.z_emb = nn.Embedding(self.coord_vocab_size, self.d_model, padding_idx=self.coord_pad_idx)
 
     def forward(self, nx: torch.Tensor, ny: torch.Tensor, nz: torch.Tensor) -> torch.Tensor:
-        """
-        nx,ny,nz: [B, S] long
-        returns:  [B, S, d_model]
-        """
-        vx = self.emb_x(nx)
-        vy = self.emb_y(ny)
-        vz = self.emb_z(nz)
-        v = torch.cat([vx, vy, vz], dim=-1)
-        return self.proj(v)
+        return self.x_emb(nx) + self.y_emb(ny) + self.z_emb(nz)
 
 
 class CrystalInputLayer(nn.Module):
     """
-    Input layer for APT:
-      token = (Z, nx, ny, nz) uint8
-      -> z_embedding + positional_embedding
-      -> [B, NMAX, d_model]
+    tokens: [B,N,4] (uint8/int32/int64) -> [B,N,d_model] float
+    out = z_emb(Z) + pos_emb(nx,ny,nz)
 
-    Z embedding:
-      - vocabulary includes [0..121] (Empty=0, elements up to 118, PAD=120, MASK=121)
-      - padding_idx = PAD_Z (=120) so PAD embedding is stable and excluded from updates
+    For speed:
+      - If tokens already int32/int64, no conversion is done.
+      - Recommended: preload tokens as int32 once.
     """
 
     def __init__(
         self,
-        max_element_z: int = 118,
-        grid_size: int = 29,
+        grid_size: int,
         d_model: int = 256,
-        pad_z_token: int = 120,
-        mask_z_token: int = 121,
-        z_embed_dim: Optional[int] = None,
-        coord_embed_dim: int = 64,
+        z_vocab_size: int = 256,
+        vocab: Optional[APTVocabSpec] = None,
+        strict: bool = False,  # set True if you want runtime range checks
     ) -> None:
         super().__init__()
-        self.max_element_z = int(max_element_z)
         self.grid_size = int(grid_size)
         self.d_model = int(d_model)
-        self.pad_z_token = int(pad_z_token)
-        self.mask_z_token = int(mask_z_token)
+        self.z_vocab_size = int(z_vocab_size)
+        self.vocab = vocab or APTVocabSpec()
+        self.strict = bool(strict)
 
-        # Ensure embedding table can index PAD/MASK tokens
-        z_vocab_size = int(self.mask_z_token) + 1  # 0..121 => 122
-        if self.pad_z_token >= z_vocab_size:
-            raise ValueError("pad_z_token must be < z_vocab_size")
-        if self.mask_z_token >= z_vocab_size:
-            raise ValueError("mask_z_token must be < z_vocab_size")
+        if self.z_vocab_size < max(self.vocab.pad_z, self.vocab.mask_z) + 1:
+            raise ValueError(
+                f"z_vocab_size too small: {self.z_vocab_size}. "
+                f"Need >= {max(self.vocab.pad_z, self.vocab.mask_z) + 1}"
+            )
 
-        z_dim = int(z_embed_dim) if z_embed_dim is not None else int(d_model)
-        self.z_emb = nn.Embedding(z_vocab_size, z_dim, padding_idx=self.pad_z_token)
+        self.z_emb = nn.Embedding(self.z_vocab_size, self.d_model, padding_idx=int(self.vocab.pad_z))
+        self.pos_emb = CrystalPositionalEmbedding(grid_size=self.grid_size, d_model=self.d_model)
 
-        self.pos_emb = CrystalPositionalEmbedding(grid_size=self.grid_size, d_model=d_model, coord_embed_dim=coord_embed_dim)
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        if tokens.ndim != 3 or tokens.size(-1) != 4:
+            raise ValueError(f"tokens must have shape [B,N,4]. got {tuple(tokens.shape)}")
 
-        # If z_dim != d_model, project
-        self.z_proj = nn.Identity() if z_dim == d_model else nn.Linear(z_dim, d_model)
+        # Accept uint8 / int32 / int64. Prefer int32 for speed+memory.
+        if tokens.dtype == torch.uint8:
+            t = tokens.to(torch.int32)
+        elif tokens.dtype in (torch.int32, torch.int64):
+            t = tokens
+        else:
+            t = tokens.to(torch.int32)
 
-    def forward(
-        self,
-        z: torch.Tensor,
-        nx: Optional[torch.Tensor] = None,
-        ny: Optional[torch.Tensor] = None,
-        nz: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """
-        Accepts either:
-          - tokens: [B, S, 4] uint8/long in `z` and nx=ny=nz=None
-        OR
-          - z,nx,ny,nz: [B, S] uint8/long each
+        Z = t[..., 0]
+        nx = t[..., 1]
+        ny = t[..., 2]
+        nz = t[..., 3]
 
-        Returns:
-          x: [B, S, d_model]
-        """
-        if nx is None and ny is None and nz is None:
-            # tokens mode
-            if z.ndim != 3 or z.size(-1) != 4:
-                raise ValueError("If nx/ny/nz are None, `z` must be tokens with shape [B,S,4].")
-            tokens = z
-            z = tokens[..., 0]
-            nx = tokens[..., 1]
-            ny = tokens[..., 2]
-            nz = tokens[..., 3]
+        if self.strict:
+            if torch.any(Z < 0) or torch.any(Z >= self.z_vocab_size):
+                raise ValueError("Z out of range for z_vocab_size")
+            if torch.any(nx < 0) or torch.any(nx > self.grid_size):
+                raise ValueError("nx out of range (expected 0..N)")
+            if torch.any(ny < 0) or torch.any(ny > self.grid_size):
+                raise ValueError("ny out of range (expected 0..N)")
+            if torch.any(nz < 0) or torch.any(nz > self.grid_size):
+                raise ValueError("nz out of range (expected 0..N)")
 
-        assert nx is not None and ny is not None and nz is not None
+        return self.z_emb(Z) + self.pos_emb(nx, ny, nz)
 
-        # uint8 -> long for Embedding
-        z_i = z.long()
-        nx_i = nx.long()
-        ny_i = ny.long()
-        nz_i = nz.long()
-
-        z_vec = self.z_proj(self.z_emb(z_i))
-        p_vec = self.pos_emb(nx_i, ny_i, nz_i)
-        return z_vec + p_vec
+    def make_pad_mask(self, tokens: torch.Tensor) -> torch.Tensor:
+        # True means ignore (PAD)
+        Z = tokens[..., 0]
+        if Z.dtype == torch.uint8:
+            Z = Z.to(torch.int32)
+        return Z.eq(int(self.vocab.pad_z))

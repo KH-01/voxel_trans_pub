@@ -9,51 +9,39 @@ Outputs:
     train.npy, val.npy, test.npy  (shape: [n_split, NMAX, 4], dtype: uint8)
     manifest.json
 
-Key requirements implemented:
-- N = int(round(L / Box))  (no hardcode)
-- token = (Z, nx, ny, nz), dtype uint8
-- special tokens:
-    PAD  = (120, N, N, N)
-    MASK = (121, N, N, N)
-- center-mode: random|all|oxygen
-- rotation: discrete (0/90/180/270 z-rot) | random (continuous z-rot)
-- jitter-std optional
-- PBC: best-effort supercell repeat
-- crop: [-L/2, L/2)
-- voxelize: floor((x+L/2)/Box)
-- collisions: keep atom closer to origin
-- empty atoms: near-neighbor 6 directions, target ~ Nreal * empty_ratio
-- NMAX: truncate by center distance, pad with PAD
-
-IMPORTANT FOR AUGMENTED CIFs:
-- If CIF filenames contain derived variants like:
-    Base__c###_Z###__rz###.cif
-  then you MUST avoid leakage across train/val/test by grouping by base_name.
-  This script supports:
-    --split-unit base
-  or
-    --split-unit auto (default): switches to base grouping if duplicates exist.
+Key points:
+- split-unit:
+    file: CIF files are assigned to train/val/test pools
+    base: derived CIFs with same base_name are grouped; pools are assigned by base
+- base split uses "element-cover" policy:
+    - bases that contain singleton elements (appear in only one base) are forced into train
+    - val/test bases must not introduce new elements absent in train
 """
 
 from __future__ import annotations
 
-import sys
 import argparse
 import json
 import os
+import sys
 import traceback
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from tqdm import tqdm
 
 from ase.io import read as ase_read
 
-# NOTE: keep this import path consistent with your repo setup
-from src.mivox.preprocess.apt_tokenizer import APTSpec, tokenize_one
+# --- allow "from src.mivox..." without PYTHONPATH in most cases ---
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.mivox.preprocess.apt_tokenizer import APTSpec, tokenize_one  # noqa: E402
 
 
 # -----------------------------
@@ -67,18 +55,6 @@ def seed_all(seed: int) -> None:
     except Exception:
         pass
     np.random.seed(int(seed))
-
-
-def _seed_u32(seed: int) -> int:
-    """
-    Ensure seed is in [0, 2**32 - 2] to satisfy numpy RandomState requirements robustly.
-    (RandomState expects 0 <= seed < 2**32)
-    """
-    m = (2**32) - 1
-    s = int(seed) % m
-    if s < 0:
-        s += m
-    return s
 
 
 # -----------------------------
@@ -110,7 +86,7 @@ def _worker_one(job: Dict[str, Any]) -> Dict[str, Any]:
             "ok": False,
             "cif_path": cif_path,
             "error": f"{type(e).__name__}: {e}",
-            "traceback": traceback.format_exc(limit=5),
+            "traceback": traceback.format_exc(limit=8),
         }
 
 
@@ -124,144 +100,276 @@ def _parse_split(vals: List[float], n: int) -> Tuple[int, int, int]:
     n_val = int(round(n * float(vals[1])))
     n_test = n - n_train - n_val
     if n_test < 0:
-        n_test = 0
+        n_test = max(0, n_test)
         n_train = n - n_val - n_test
     return n_train, n_val, n_test
 
 
-def _base_name_from_path(cif_path: str) -> str:
-    """
-    Extract base_name for leakage-free splitting.
-    - If augmented: Base__c###_Z###__rz###.cif -> Base
-    - If not augmented: Foo.cif -> Foo
-    """
-    stem = Path(cif_path).stem
-    return stem.split("__")[0] if "__" in stem else stem
+def _base_name_from_path(p: Path) -> str:
+    # e.g. "Si_diamond__c000_Z014__rz090.cif" -> "Si_diamond"
+    stem = p.stem
+    if "__" in stem:
+        return stem.split("__", 1)[0]
+    return stem
 
 
-def _make_cif_pools(
-    cif_files: List[str],
-    split: List[float],
-    seed: int,
-    split_unit: str,  # "auto" | "file" | "base"
-) -> Dict[str, Any]:
-    """
-    Returns:
-      {
-        "split_unit_effective": "file"|"base",
-        "train_pool": [cif_path...],
-        "val_pool":   [cif_path...],
-        "test_pool":  [cif_path...],
-        "group_info": {...}  # optional stats
-      }
-    """
-    rng = np.random.RandomState(_seed_u32(seed) + 12345)
-
-    # Decide effective mode
-    base_names = [_base_name_from_path(p) for p in cif_files]
-    uniq, counts = np.unique(np.asarray(base_names, dtype=object), return_counts=True)
-    has_duplicates = bool(np.any(counts >= 2))
-
-    if split_unit == "auto":
-        split_unit_eff = "base" if has_duplicates else "file"
-    elif split_unit in ("file", "base"):
-        split_unit_eff = split_unit
-    else:
-        raise ValueError("--split-unit must be auto|file|base")
-
-    if split_unit_eff == "file":
-        # Shuffle file list then slice by counts
-        idx = np.arange(len(cif_files))
-        rng.shuffle(idx)
-        n_train, n_val, n_test = _parse_split(split, len(cif_files))
-        train_pool = [cif_files[i] for i in idx[:n_train]]
-        val_pool = [cif_files[i] for i in idx[n_train:n_train + n_val]]
-        test_pool = [cif_files[i] for i in idx[n_train + n_val:]]
-        return {
-            "split_unit_effective": "file",
-            "train_pool": train_pool,
-            "val_pool": val_pool,
-            "test_pool": test_pool,
-            "group_info": {
-                "num_files": int(len(cif_files)),
-                "num_base_names": int(len(uniq)),
-                "has_duplicates": has_duplicates,
-            },
-        }
-
-    # base grouping
-    groups: Dict[str, List[str]] = {}
-    for p in cif_files:
-        b = _base_name_from_path(p)
-        groups.setdefault(b, []).append(p)
-
-    bases = sorted(groups.keys())
-    rng.shuffle(bases)
-
-    n_groups = len(bases)
+def _split_counts_for_groups(n_groups: int, ratios: Tuple[float, float, float]) -> Tuple[int, int, int]:
+    tr, va, te = ratios
     if n_groups < 3:
-        # Not enough groups to form train/val/test meaningfully; fallback to file split
-        # (Still deterministic; better than empty pools.)
-        idx = np.arange(len(cif_files))
-        rng.shuffle(idx)
-        n_train, n_val, n_test = _parse_split(split, len(cif_files))
-        train_pool = [cif_files[i] for i in idx[:n_train]]
-        val_pool = [cif_files[i] for i in idx[n_train:n_train + n_val]]
-        test_pool = [cif_files[i] for i in idx[n_train + n_val:]]
-        return {
-            "split_unit_effective": "file(fallback_from_base_due_to_few_groups)",
-            "train_pool": train_pool,
-            "val_pool": val_pool,
-            "test_pool": test_pool,
-            "group_info": {
-                "num_files": int(len(cif_files)),
-                "num_base_names": int(n_groups),
-                "has_duplicates": has_duplicates,
-                "fallback_reason": "n_groups < 3",
-            },
+        raise ValueError("n_groups < 3 cannot do 3-way group split.")
+
+    n_val = max(1, int(round(n_groups * va)))
+    n_test = max(1, int(round(n_groups * te)))
+    # ensure train has at least 1
+    n_train = n_groups - n_val - n_test
+    if n_train < 1:
+        # steal from the larger of val/test
+        if n_val >= n_test and n_val > 1:
+            n_val -= 1
+        elif n_test > 1:
+            n_test -= 1
+        n_train = n_groups - n_val - n_test
+    if n_train < 1:
+        # last resort: keep 1 train, compress val/test
+        n_train = 1
+        rem = n_groups - 1
+        n_val = max(1, rem // 2)
+        n_test = rem - n_val
+        if n_test < 1:
+            n_test = 1
+            n_val = rem - 1
+
+    assert n_train + n_val + n_test == n_groups
+    return n_train, n_val, n_test
+
+
+def _make_file_pools(
+    cif_files: List[str],
+    seed: int,
+    ratios: Tuple[float, float, float],
+) -> Tuple[List[str], List[str], List[str], Dict[str, Any]]:
+    rng = np.random.RandomState(int(seed))
+    files = list(cif_files)
+    rng.shuffle(files)
+    n = len(files)
+    n_train, n_val, n_test = _parse_split([ratios[0], ratios[1], ratios[2]], n)
+    train_pool = files[:n_train]
+    val_pool = files[n_train:n_train + n_val]
+    test_pool = files[n_train + n_val:]
+    info = {
+        "mode": "file",
+        "n_files": int(n),
+        "train_pool_size": int(len(train_pool)),
+        "val_pool_size": int(len(val_pool)),
+        "test_pool_size": int(len(test_pool)),
+    }
+    return train_pool, val_pool, test_pool, info
+
+
+def _read_elements_from_cif(cif_path: str) -> Set[int]:
+    atoms = ase_read(cif_path)
+    nums = atoms.get_atomic_numbers()
+    return set(int(z) for z in nums)
+
+
+def _make_base_pools_element_cover(
+    cif_files: List[str],
+    seed: int,
+    ratios: Tuple[float, float, float],
+) -> Tuple[List[str], List[str], List[str], Dict[str, Any]]:
+    """
+    Group CIFs by base_name and assign bases to splits with constraints:
+      - singleton-element bases (an element appears in only one base) are forced into train
+      - val/test bases must not introduce new elements absent in train
+    """
+    rng = np.random.RandomState(int(seed))
+
+    # group files by base
+    base_to_files: Dict[str, List[str]] = defaultdict(list)
+    for f in cif_files:
+        b = _base_name_from_path(Path(f))
+        base_to_files[b].append(f)
+
+    bases = sorted(base_to_files.keys())
+    n_bases = len(bases)
+    if n_bases < 3:
+        # cannot do 3-way base split reliably; caller should fallback
+        return [], [], [], {
+            "mode": "base",
+            "fallback_reason": "n_groups < 3",
+            "n_bases": int(n_bases),
         }
 
-    g_train, g_val, g_test = _parse_split(split, n_groups)
+    # representative file per base to infer elements
+    base_elems: Dict[str, Set[int]] = {}
+    for b in bases:
+        rep = sorted(base_to_files[b])[0]
+        try:
+            base_elems[b] = _read_elements_from_cif(rep)
+        except Exception as e:
+            raise RuntimeError(f"Failed to read CIF for base={b} rep={rep}: {type(e).__name__}: {e}") from e
 
-    # Ensure each split gets at least 1 group if possible
-    # (Minor adjustment in extreme splits)
-    if g_train == 0:
-        g_train = 1
-    if g_val == 0:
-        g_val = 1
-    if g_train + g_val >= n_groups:
-        g_val = max(1, n_groups - g_train - 1)
-    g_test = n_groups - g_train - g_val
-    if g_test <= 0:
-        g_test = 1
-        if g_train > 1:
-            g_train -= 1
-        else:
-            g_val = max(1, g_val - 1)
-        g_test = n_groups - g_train - g_val
+    # element -> bases
+    elem_to_bases: Dict[int, List[str]] = defaultdict(list)
+    for b, elems in base_elems.items():
+        for z in elems:
+            elem_to_bases[int(z)].append(b)
 
-    train_bases = bases[:g_train]
-    val_bases = bases[g_train:g_train + g_val]
-    test_bases = bases[g_train + g_val:]
+    # bases forced into train (singleton elements)
+    forced_train: Set[str] = set()
+    singleton_elements: List[int] = []
+    for z, bs in elem_to_bases.items():
+        uniq = sorted(set(bs))
+        if len(uniq) == 1:
+            forced_train.add(uniq[0])
+            singleton_elements.append(int(z))
+    singleton_elements = sorted(set(singleton_elements))
 
-    train_pool = [p for b in train_bases for p in groups[b]]
-    val_pool = [p for b in val_bases for p in groups[b]]
-    test_pool = [p for b in test_bases for p in groups[b]]
+    # targets in terms of base-count (not file-count)
+    n_train_t, n_val_t, n_test_t = _split_counts_for_groups(n_bases, ratios)
 
-    return {
-        "split_unit_effective": "base",
-        "train_pool": train_pool,
-        "val_pool": val_pool,
-        "test_pool": test_pool,
-        "group_info": {
-            "num_files": int(len(cif_files)),
-            "num_base_names": int(n_groups),
-            "has_duplicates": has_duplicates,
-            "train_base_names_preview": train_bases[:50],
-            "val_base_names_preview": val_bases[:50],
-            "test_base_names_preview": test_bases[:50],
+    # shuffle bases deterministically (but stable)
+    bases_shuf = bases[:]
+    rng.shuffle(bases_shuf)
+
+    train_bases: List[str] = []
+    val_bases: List[str] = []
+    test_bases: List[str] = []
+
+    # 1) start train with forced
+    forced_list = [b for b in bases_shuf if b in forced_train]
+    train_bases.extend(forced_list)
+
+    # element counts in train for donation logic
+    elem_count_train = Counter()
+    for b in train_bases:
+        elem_count_train.update(base_elems[b])
+
+    def train_elems_set() -> Set[int]:
+        return set(elem_count_train.keys())
+
+    remaining = [b for b in bases_shuf if b not in set(train_bases)]
+
+    # 2) any base that would introduce new elements cannot go to val/test -> must go to train
+    #    (this grows train elements so other bases can become eligible)
+    changed = True
+    while changed:
+        changed = False
+        te = train_elems_set()
+        new_remaining: List[str] = []
+        for b in remaining:
+            if not base_elems[b].issubset(te):
+                # must be in train
+                train_bases.append(b)
+                elem_count_train.update(base_elems[b])
+                changed = True
+            else:
+                new_remaining.append(b)
+        remaining = new_remaining
+
+    # 3) now remaining bases are "eligible" (no new elements vs train)
+    eligible = remaining[:]  # these can be val/test
+    rng.shuffle(eligible)
+
+    need = n_val_t + n_test_t
+
+    # if not enough eligible, try donating redundant bases from train
+    if len(eligible) < need:
+        # donatable: not forced, and removing it would not remove any element from train
+        train_set = set(train_bases)
+
+        def is_donatable(b: str) -> bool:
+            if b in forced_train:
+                return False
+            # for every element in this base, there must be >=2 occurrences in train
+            for z in base_elems[b]:
+                if elem_count_train[int(z)] < 2:
+                    return False
+            return True
+
+        donatable = [b for b in train_bases if is_donatable(b)]
+        rng.shuffle(donatable)
+
+        for b in donatable:
+            if len(eligible) >= need:
+                break
+            # move b from train -> eligible pool
+            train_bases.remove(b)
+            for z in base_elems[b]:
+                elem_count_train[int(z)] -= 1
+                if elem_count_train[int(z)] <= 0:
+                    del elem_count_train[int(z)]
+            eligible.append(b)
+
+        rng.shuffle(eligible)
+
+    # still not enough: base split with strict element-cover is impossible -> fallback to file split
+    if len(eligible) < need:
+        info = {
+            "mode": "base",
+            "policy": "element_cover",
+            "n_bases": int(n_bases),
+            "n_train_target": int(n_train_t),
+            "n_val_target": int(n_val_t),
+            "n_test_target": int(n_test_t),
+            "forced_train_bases": sorted(set(forced_train)),
+            "singleton_elements": singleton_elements,
+            "fallback_reason": "not_enough_eligible_bases_for_val_test_under_element_cover",
+            "eligible_bases": int(len(eligible)),
+        }
+        return [], [], [], info
+
+    # assign val/test
+    val_bases = eligible[:n_val_t]
+    test_bases = eligible[n_val_t:n_val_t + n_test_t]
+
+    # all remaining bases (eligible but not picked) go to train
+    picked = set(val_bases) | set(test_bases)
+    for b in eligible[n_val_t + n_test_t:]:
+        if b not in picked:
+            train_bases.append(b)
+
+    # sanity: ensure disjoint and cover all bases
+    all_assigned = set(train_bases) | set(val_bases) | set(test_bases)
+    if all_assigned != set(bases):
+        missing = sorted(set(bases) - all_assigned)
+        extra = sorted(all_assigned - set(bases))
+        raise RuntimeError(f"Base split assignment mismatch. missing={missing} extra={extra}")
+
+    # build file pools
+    def files_of(bs: List[str]) -> List[str]:
+        out: List[str] = []
+        for b in bs:
+            out.extend(sorted(base_to_files[b]))
+        return out
+
+    train_pool = files_of(train_bases)
+    val_pool = files_of(val_bases)
+    test_pool = files_of(test_bases)
+
+    info = {
+        "mode": "base",
+        "policy": "element_cover",
+        "n_files": int(len(cif_files)),
+        "n_bases": int(n_bases),
+        "n_train_target": int(n_train_t),
+        "n_val_target": int(n_val_t),
+        "n_test_target": int(n_test_t),
+        "train_bases": sorted(train_bases),
+        "val_bases": sorted(val_bases),
+        "test_bases": sorted(test_bases),
+        "forced_train_bases": sorted(set(forced_train)),
+        "singleton_elements": singleton_elements,
+        "train_pool_size": int(len(train_pool)),
+        "val_pool_size": int(len(val_pool)),
+        "test_pool_size": int(len(test_pool)),
+        "base_preview": {
+            "train": sorted(train_bases)[:20],
+            "val": sorted(val_bases)[:20],
+            "test": sorted(test_bases)[:20],
         },
     }
+    return train_pool, val_pool, test_pool, info
 
 
 def main() -> None:
@@ -282,15 +390,12 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=8)
 
-    # robustness
     p.add_argument("--max-attempts", type=int, default=5, help="max resample attempts per sample slot")
     p.add_argument("--cif-glob", type=str, default="**/*.cif", help="glob under cif-dir")
     p.add_argument("--verbose-errors", action="store_true", help="print full tracebacks for failures")
 
-    # NEW: leakage-safe split
-    p.add_argument("--split-unit", type=str, choices=["auto", "file", "base"], default="auto",
-                   help="auto: base if duplicates exist else file. base: group by base_name derived from filename stem before '__'.")
-
+    p.add_argument("--split-unit", choices=["auto", "file", "base"], default="auto")
+    
     args = p.parse_args()
     seed_all(args.seed)
 
@@ -298,7 +403,7 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cif_files = sorted([str(p) for p in cif_dir.glob(args.cif_glob) if p.is_file()])
+    cif_files = sorted([str(pp) for pp in cif_dir.glob(args.cif_glob) if pp.is_file()])
     if len(cif_files) == 0:
         raise FileNotFoundError(f"No CIF files found under: {cif_dir}")
 
@@ -315,48 +420,40 @@ def main() -> None:
 
     n_total = int(args.num_samples)
     n_train, n_val, n_test = _parse_split(list(args.split), n_total)
+    ratios = (float(args.split[0]), float(args.split[1]), float(args.split[2]))
 
-    # Determine CIF pools per split (file-split or base-group-split)
-    pools = _make_cif_pools(
-        cif_files=cif_files,
-        split=list(args.split),
-        seed=int(args.seed),
-        split_unit=str(args.split_unit),
-    )
-    train_pool: List[str] = pools["train_pool"]
-    val_pool: List[str] = pools["val_pool"]
-    test_pool: List[str] = pools["test_pool"]
+    # --- build CIF pools (files from which we sample per split) ---
+    split_unit_effective = None
+    pool_info: Dict[str, Any] = {}
 
-    if len(train_pool) == 0 or len(val_pool) == 0 or len(test_pool) == 0:
-        # Hard error: cannot sample in some split. Better to fail early.
-        raise RuntimeError(
-            f"Split pools invalid (empty). "
-            f"train_pool={len(train_pool)} val_pool={len(val_pool)} test_pool={len(test_pool)}. "
-            f"Try more CIFs, or set --split-unit file."
-        )
-
-    # shuffled assignment of global samples -> split/local index
-    order = np.arange(n_total, dtype=np.int64)
-    rng = np.random.RandomState(_seed_u32(int(args.seed)))
-    rng.shuffle(order)
-
-    split_of = np.empty(n_total, dtype=np.int8)
-    local_of = np.empty(n_total, dtype=np.int64)
-
-    counters = {"train": 0, "val": 0, "test": 0}
-    for i, g in enumerate(order.tolist()):
-        if i < n_train:
-            sp = "train"
-        elif i < n_train + n_val:
-            sp = "val"
+    if args.split_unit == "file":
+        train_pool, val_pool, test_pool, pool_info = _make_file_pools(cif_files, args.seed, ratios)
+        split_unit_effective = "file"
+    elif args.split_unit == "base":
+        train_pool, val_pool, test_pool, pool_info = _make_base_pools_element_cover(cif_files, args.seed, ratios)
+        if train_pool and val_pool and test_pool:
+            split_unit_effective = "base"
         else:
-            sp = "test"
-        li = counters[sp]
-        counters[sp] += 1
-        split_of[g] = {"train": 0, "val": 1, "test": 2}[sp]
-        local_of[g] = li
+            # fallback to file split
+            train_pool, val_pool, test_pool, file_info = _make_file_pools(cif_files, args.seed, ratios)
+            pool_info = {"fallback_to_file": True, "base_info": pool_info, "file_info": file_info}
+            split_unit_effective = "file(fallback_from_base)"
+    else:  # auto
+        # decide by number of base groups
+        base_names = sorted({_base_name_from_path(Path(f)) for f in cif_files})
+        if len(base_names) >= 3:
+            train_pool, val_pool, test_pool, pool_info = _make_base_pools_element_cover(cif_files, args.seed, ratios)
+            if train_pool and val_pool and test_pool:
+                split_unit_effective = "base"
+            else:
+                train_pool, val_pool, test_pool, file_info = _make_file_pools(cif_files, args.seed, ratios)
+                pool_info = {"fallback_to_file": True, "base_info": pool_info, "file_info": file_info}
+                split_unit_effective = "file(fallback_from_base)"
+        else:
+            train_pool, val_pool, test_pool, pool_info = _make_file_pools(cif_files, args.seed, ratios)
+            split_unit_effective = "file"
 
-    # create .npy memmaps
+    # create memmaps
     def _open_split(name: str, n_rows: int) -> np.memmap:
         path = out_dir / f"{name}.npy"
         mm = np.lib.format.open_memmap(
@@ -374,30 +471,51 @@ def main() -> None:
     test_mm = _open_split("test", n_test)
     split_mms = {0: train_mm, 1: val_mm, 2: test_mm}
 
-    # generation loop with resampling attempts
-    failures: List[Dict[str, Any]] = []
-    filled = 0
-    slots = list(range(n_total))
-    attempts = np.zeros(n_total, dtype=np.int32)
+    # shuffled assignment of sample slots -> split/local index
+    order = np.arange(n_total, dtype=np.int64)
+    rng = np.random.RandomState(int(args.seed))
+    rng.shuffle(order)
 
-    def _pool_for_split(sp: int) -> List[str]:
-        return train_pool if sp == 0 else (val_pool if sp == 1 else test_pool)
+    split_of = np.empty(n_total, dtype=np.int8)
+    local_of = np.empty(n_total, dtype=np.int64)
+    counters = {"train": 0, "val": 0, "test": 0}
+
+    for i, g in enumerate(order.tolist()):
+        if i < n_train:
+            sp = "train"
+        elif i < n_train + n_val:
+            sp = "val"
+        else:
+            sp = "test"
+        li = counters[sp]
+        counters[sp] += 1
+        split_of[g] = {"train": 0, "val": 1, "test": 2}[sp]
+        local_of[g] = li
+
+    pools = {0: train_pool, 1: val_pool, 2: test_pool}
+    if len(train_pool) == 0 or len(val_pool) == 0 or len(test_pool) == 0:
+        raise RuntimeError(f"Empty CIF pool detected: train={len(train_pool)} val={len(val_pool)} test={len(test_pool)}")
+
+    attempts = np.zeros(n_total, dtype=np.int32)
 
     def make_job(gidx: int) -> Dict[str, Any]:
         sp = int(split_of[gidx])
-        pool = _pool_for_split(sp)
+        pool = pools[sp]
+        # choose a CIF from the split pool
+        cif_rng = np.random.RandomState(int(args.seed) + 12345 + sp * 1000)
+        cif_path = pool[int(cif_rng.randint(0, len(pool)))]
 
-        # deterministic seed per sample (bounded to uint32 range)
+        # seed must be within uint32 range for RandomState
+        # use modular reduction for stability
         raw = int(args.seed) + 1000003 * int(gidx) + 17 * int(attempts[gidx])
-        sample_seed = _seed_u32(raw)
-
-        # deterministic CIF choice per sample_seed (so retries still deterministic via attempts)
-        pick_rng = np.random.RandomState(sample_seed)
-        cif_path = pool[int(pick_rng.randint(0, len(pool)))]
-
+        sample_seed = int(raw % (2**32 - 1))
         return {"cif_path": cif_path, "seed": sample_seed, "spec_dict": asdict(spec)}
 
     max_inflight = max(4, int(args.workers) * 4)
+    failures: List[Dict[str, Any]] = []
+    filled = 0
+
+    slots = list(range(n_total))
     pbar = tqdm(total=n_total, desc="build_apt_dataset", unit="sample")
 
     with ProcessPoolExecutor(max_workers=int(args.workers)) as ex:
@@ -443,7 +561,6 @@ def main() -> None:
                 break
 
     pbar.close()
-
     train_mm.flush()
     val_mm.flush()
     test_mm.flush()
@@ -456,16 +573,16 @@ def main() -> None:
         "num_samples_requested": int(n_total),
         "split": {"train": int(n_train), "val": int(n_val), "test": int(n_test)},
         "split_unit": str(args.split_unit),
-        "split_unit_effective": pools.get("split_unit_effective"),
+        "split_unit_effective": str(split_unit_effective),
         "cif_pools": {
             "train_pool_size": int(len(train_pool)),
             "val_pool_size": int(len(val_pool)),
             "test_pool_size": int(len(test_pool)),
-            "train_pool_preview": train_pool[:30],
-            "val_pool_preview": val_pool[:30],
-            "test_pool_preview": test_pool[:30],
+            "train_pool_preview": train_pool[:50],
+            "val_pool_preview": val_pool[:50],
+            "test_pool_preview": test_pool[:50],
+            "pool_info": pool_info,
         },
-        "group_info": pools.get("group_info", {}),
         "spec": {
             "box_length": float(spec.box_length),
             "voxel_size": float(spec.voxel_size),
@@ -503,7 +620,7 @@ def main() -> None:
             "test": [int(n_test), int(spec.nmax), 4],
             "dtype": "uint8",
             "failed_slots": int(len(failures)),
-            "split_unit_effective": pools.get("split_unit_effective"),
+            "split_unit_effective": str(split_unit_effective),
         },
         ensure_ascii=False,
         indent=2

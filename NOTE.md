@@ -1182,6 +1182,156 @@ python scripts/pretrain_apt_mlm.py \
 
 ---
 
+## E-4: 多タスク化（Z + coords を同時に予測）
+
+目的：
+- E-2/E-3 では「coords を隠す」ことで in-fill 難度を上げたが、損失は Z のみだった。
+- **真の in-fill**（欠損補完）に寄せるため、Z だけでなく **座標 nx/ny/nz も予測対象**にする。
+- Z の分類と coords の分類を **多タスク**として同時学習し、表現学習としても一貫した圧力を掛ける。
+
+設計（E-4）：
+- 既存：Z の MLM（分類）
+- 追加：coords（nx/ny/nz）の分類ヘッド
+  - coord_vocab = N+1（0..N）
+  - coord_mask_value = N（manifest の N）
+- マスク戦略：
+  - `--coord-mask-strategy one_axis`：マスクされた位置に対して、x/y/z のうち **1 軸だけ**を欠損にする（安定しやすい）
+  - `--coord-mask-strategy all_axes`：マスク位置で x/y/z 全てを欠損にする（難度が高い）
+- 損失：
+  - total_loss = z_loss + coord_loss_weight * coord_loss
+  - coord_loss は（mask された軸のみ）cross entropy を集計
+- 指標（ログ）：
+  - Z: masked acc（従来）
+  - coord: masked acc（total + per-axis）
+  - strict: masked-Z 位置で「Z と（該当する）coords が全て正解」の割合（infill品質の近似指標）
+
+bash実行コマンド（E-4-1: one_axis + weight=1.0）：
+~~~bash
+python scripts/pretrain_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --device cuda --preload-device gpu \
+  --batch-size 128 --epochs 3 \
+  --mask-mode real --mask-coords \
+  --coord-mask-strategy one_axis \
+  --coord-loss-weight 1.0 \
+  --mask-prob 0.15 \
+  --eval-every 500 --save-every 500 --log-every 50 \
+  --amp --seed 0 \
+  --exp-name zoo_file_infill_mt_v1
+~~~
+
+（確認済み）出力例（Zは高いが coord は低く、ここが改善ターゲット）：
+~~~text
+=== APT MLM (experiment-ready, Step B metrics + E-4 coord prediction) ===
+...
+epoch=0 step=    50 loss=2.8569 (z=0.2411, c=2.6158) acc=0.8734 ... | coord_acc=0.1307 (x=0.1281, y=0.1281, z=0.1361)
+...
+[final eval] val_loss=1.5965 (z=0.0682, c=1.5283) acc=0.9621 ... | coord_acc=0.2659 (x=0.2947, y=0.2864, z=0.2162)
+done.
+~~~
+
+メモ：
+- `mask_mode=real` により EMPTY は補完対象にしないため、empty 指標は 0.0 になる（意図通り）。
+- coord_acc が低いのは「座標予測が難しい／表現が座標に最適化されていない」ことを示す。
+- strict は概ね coord_acc に引っ張られるため、infill 品質改善には coords の改善が必須。
+
+---
+
+## E-5: 推論・評価スクリプト（1-pass argmax infill）
+
+目的：
+- 学習したモデルが実際に欠損補完できるかを **推論スクリプト**で確認する。
+- 学習中の val_acc は「訓練時マスクに対する分類」なので、infill での挙動を別途確認する。
+
+設計：
+- `best.ckpt` をロード
+- 同じマスク（Z + coords）を適用
+- 1 回 forward して argmax で復元（反復なし）
+- 指標：
+  - Z masked accuracy
+  - coord masked accuracy（total + per-axis）
+  - strict token accuracy（masked-Z 位置で Z と該当 coords が一致）
+
+bash実行コマンド（E-5: 1-pass 評価）：
+~~~bash
+python scripts/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --seed 0 --amp
+~~~
+
+（確認済み）出力例：
+~~~text
+=== E-5 infill eval summary (1-pass argmax) ===
+Z    : acc=0.9626  n=42289
+Coord: acc=0.2691  n=42289  (x=0.2988, y=0.2897, z=0.2188)
+Strict token (masked-Z positions): acc=0.2639
+~~~
+
+メモ：
+- OOM の場合は `--batch-size` を下げるか `--micro-batch-size` を小さくする。
+- strict が低い理由は coord の精度が低いため（Z は高い）。
+
+---
+
+## E-6: 反復 infill（iterative refinement）
+
+目的：
+- 1-pass では一度に決め打ちするため、局所的に間違えた補完が回復しにくい。
+- 反復により「埋め直し」を行い、infill の改善余地があるかを確認する。
+
+設計（E-6）：
+- マスク位置は固定（初回の mask_pos を保持）
+- step ごとに forward → サンプリング（temperature/topk） → tokens を更新
+- step ごとに指標を出力：
+  - Z acc / coord acc / strict
+- `temperature=0.0` は greedy（argmax）
+- `temperature>0` は確率的サンプル（探索）
+
+bash実行コマンド（E-6: 反復 + greedy）：
+~~~bash
+python scripts/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --steps 10 --temperature 0.0 --topk 0 \
+  --seed 0 --amp
+~~~
+
+bash実行コマンド（E-6: 反復 + temperature sampling）：
+~~~bash
+python scripts/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --steps 10 --temperature 1.0 --topk 0 \
+  --seed 0 --amp
+~~~
+
+（確認済み）観察：
+- 多くの設定で **step=1 が best_strict** となり、反復で改善しない／悪化する傾向がある。
+
+解釈（暫定）：
+- 現設計は「毎 step で全 masked を更新」しており、誤りが再注入されて揺れる可能性がある。
+- 反復を改善につなげるには、以下が必要になることが多い：
+  - 確信度（max prob）で上位だけ確定し、マスク集合を段階的に減らす（MaskGIT 風）
+  - step ごとに温度や topk をスケジュールする
+  - strict を直接改善する目的関数（もしくは補助損失）を導入する
+
+---
 
 # zinc blende と wurtzite の違い関連
 

@@ -45,7 +45,7 @@ artifacts/fig/
 ```bash
 mkdir -p artifacts/fig/html
 
-python scripts/viz_apt_sample_plotly.py \
+python scripts/viz/viz_apt_sample_plotly.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --cif data/raw/demo/cif_zoo/Si_diamond.cif \
   --seed 0 \

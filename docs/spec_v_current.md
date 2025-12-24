@@ -176,15 +176,15 @@ nmax=550、PAD_Z=120、MASK_Z=121、座標マスク値=29、N=29 …など
 
 [P3-1] データ生成（manifest出力付き）
 
-scripts/build_apt_dataset.py 実行例・出力例を整理
+scripts/data/build_apt_dataset.py 実行例・出力例を整理
 
 [P3-2] 学習（E-4）再現コマンドを1本に固定
 
-scripts/pretrain_apt_mlm.py --exp-name ...
+scripts/train/pretrain_apt_mlm.py --exp-name ...
 
 [P3-3] 推論評価（E-6）再現コマンドを1本に固定
 
-scripts/infill_apt_mlm.py --steps ... --temperature ... --topk ...
+scripts/train/infill_apt_mlm.py --steps ... --temperature ... --topk ...
 
 [P3-4] メトリクス提出形
 
@@ -399,10 +399,10 @@ build → pretrain → infill → viz
 
 ## 【再現性（提出・発表向けの運用）】
 【0023】本発明の実施例は、以下の成果物により再現可能である（提出・発表では同一コマンドによる再現性を重視する）：
-- データ生成：`scripts/build_apt_dataset.py` により `train.npy/val.npy/test.npy` と `manifest.json` を生成  
-- 学習：`scripts/pretrain_apt_mlm.py` により `runs/apt_mlm/<exp>/` に `best.ckpt/config.json/metrics.jsonl` を保存  
-- 推論評価（反復infill）：`scripts/infill_apt_mlm.py` により step-wise 指標を出力  
-- 可視化：`scripts/viz_apt_sample_plotly.py`, `scripts/viz_apt_infill_compare_plotly.py` により CIF→トークン→復元推移を可視化
+- データ生成：`scripts/data/build_apt_dataset.py` により `train.npy/val.npy/test.npy` と `manifest.json` を生成  
+- 学習：`scripts/train/pretrain_apt_mlm.py` により `runs/apt_mlm/<exp>/` に `best.ckpt/config.json/metrics.jsonl` を保存  
+- 推論評価（反復infill）：`scripts/train/infill_apt_mlm.py` により step-wise 指標を出力  
+- 可視化：`scripts/viz/viz_apt_sample_plotly.py`, `scripts/viz/viz_apt_infill_compare_plotly.py` により CIF→トークン→復元推移を可視化
 
 （注）数値仕様の正本は `manifest.json`（spec）であり、学習設定・推論設定は `runs/.../config.json` とコマンドログにより追跡する。
 

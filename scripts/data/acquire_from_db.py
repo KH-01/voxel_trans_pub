@@ -4,10 +4,10 @@
 """
 Compatibility wrapper.
 
-If you previously used `scripts/acquire_from_db.py`, keep that command working by
-delegating to `scripts/acquire_cif.py --source optimade`.
+If you previously used `scripts/data/acquire_from_db.py`, keep that command working by
+delegating to `scripts/data/acquire_cif.py --source optimade`.
 
-For the new workflow, prefer using `scripts/acquire_cif.py` directly.
+For the new workflow, prefer using `scripts/data/acquire_cif.py` directly.
 """
 
 from __future__ import annotations

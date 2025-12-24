@@ -51,7 +51,7 @@ APT token は 1 点（スロット）を `[Z, x, y, z]` の 4-tuple で表現し
 ### 2.1 APTデータ生成（manifest.json 出力付き）
 
 ```bash
-python scripts/build_apt_dataset.py \
+python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif_zoo \
   --out-dir data/processed/apt_demo_zoo_file_split \
   --num-samples 20000 \
@@ -79,7 +79,7 @@ python scripts/build_apt_dataset.py \
 例（coordsも隠す＝infill寄り）：
 
 ```bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -101,7 +101,7 @@ python scripts/pretrain_apt_mlm.py \
 ### 2.3 infill評価（E-6：反復infill + step-wise 指標）
 
 ```bash
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda \
@@ -208,7 +208,7 @@ python scripts/infill_apt_mlm.py \
 例：APTサンプルのHTMLを出す（PNGは出さない）
 
 ```bash
-python scripts/viz_apt_sample_plotly.py \
+python scripts/viz/viz_apt_sample_plotly.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --split val --index 0 \
   --out artifacts/fig/html/p4_1_sample_val0.html
@@ -228,7 +228,7 @@ PNG化は環境依存が大きいので、ローカルPCで行う運用に切り
 
 ### 7.1 manifest.json が見当たらない
 - `data/processed/<dataset>/manifest.json` を探してください
-- `scripts/build_apt_dataset.py` は出力ディレクトリ直下に `manifest.json` を生成します
+- `scripts/data/build_apt_dataset.py` は出力ディレクトリ直下に `manifest.json` を生成します
 
 ### 7.2 Plotlyで pandas が無いと言われる
 - `plotly.express` を使う実装だと pandas が必要です
@@ -242,11 +242,11 @@ PNG化は環境依存が大きいので、ローカルPCで行う運用に切り
 
 ## 8. 参考：主要スクリプト
 
-- `scripts/build_apt_dataset.py`：CIF→APT dataset（manifest生成）
-- `scripts/pretrain_apt_mlm.py`：MLM/infill向け事前学習
-- `scripts/infill_apt_mlm.py`：E-6 反復infill評価（steps/temperature/topk + step-wise指標）
-- `scripts/viz_apt_sample_plotly.py`：APTサンプル可視化（HTML）
-- `scripts/viz_apt_infill_compare_plotly.py`：infillのステップ比較可視化（HTML）
+- `scripts/data/build_apt_dataset.py`：CIF→APT dataset（manifest生成）
+- `scripts/train/pretrain_apt_mlm.py`：MLM/infill向け事前学習
+- `scripts/train/infill_apt_mlm.py`：E-6 反復infill評価（steps/temperature/topk + step-wise指標）
+- `scripts/viz/viz_apt_sample_plotly.py`：APTサンプル可視化（HTML）
+- `scripts/viz/viz_apt_infill_compare_plotly.py`：infillのステップ比較可視化（HTML）
 
 ---
 

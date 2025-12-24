@@ -64,7 +64,7 @@
   - を吸収して logits を返す
 
 **成果物**
-- `scripts/generate_apt.py`（互換対応版）
+- `scripts/generation/generate_apt.py`（互換対応版）
 - `tests/test_ckpt_compat.py`（ckptロードが通ることだけを検証）
 
 ---
@@ -84,7 +84,7 @@
 
 **成果物**
 - `src/mivox/generation/frontier.py`
-- `scripts/generate_apt.py` 統合（候補点生成をモデル外部へ）
+- `scripts/generation/generate_apt.py` 統合（候補点生成をモデル外部へ）
 
 ---
 
@@ -115,7 +115,7 @@
 
 **成果物**
 - `src/mivox/generation/stop_criteria.py`
-- `scripts/generate_apt.py` 統合（停止判定）
+- `scripts/generation/generate_apt.py` 統合（停止判定）
 
 ---
 
@@ -159,7 +159,7 @@
 
 **成果物**
 - `src/mivox/generation/select.py`
-- `scripts/generate_apt.py` 統合
+- `scripts/generation/generate_apt.py` 統合
 
 ---
 

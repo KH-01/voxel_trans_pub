@@ -15,10 +15,10 @@ Modes:
 
 Examples:
   # local collect
-  python scripts/acquire_cif.py --source local --cif-dir data/raw/somewhere --out-dir data/raw/all_cif
+  python scripts/data/acquire_cif.py --source local --cif-dir data/raw/somewhere --out-dir data/raw/all_cif
 
   # OPTIMADE (3D crystals)
-  python scripts/acquire_cif.py --source optimade --out-dir data/raw/mc3d/cif \
+  python scripts/data/acquire_cif.py --source optimade --out-dir data/raw/mc3d/cif \
     --optimade-base https://optimade.materialscloud.org/main/mc3d-pbe-v1 \
     --optimade-filter 'nperiodic_dimensions=3' --max-structures 2000
 """

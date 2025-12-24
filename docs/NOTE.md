@@ -198,7 +198,7 @@ PY
 到達条件：`N=29` / `PAD coords == N` / 非PAD座標範囲OK / batch shape OK が出る。
 
 ~~~bash
-python scripts/quicklook_apt_batch.py \
+python scripts/viz/quicklook_apt_batch.py \
   --data-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
   --split train \
   --batch-size 64 \
@@ -234,11 +234,11 @@ empty_ratio among nonPAD tokens: 0.3341
 到達条件：loss が出る、`backward()` が通る
 
 ファイル追加：
-- `scripts/pretrain_apt_mlm.py`
+- `scripts/train/pretrain_apt_mlm.py`
 
 まずは 200 step（到達条件：loss/acc が表示される）
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
   --batch-size 64 \
   --max-steps 200 \
@@ -254,7 +254,7 @@ python scripts/pretrain_apt_mlm.py \
 到達条件：`--overfit-n 128` で loss がはっきり下がる
 
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
   --overfit-n 128 \
   --batch-size 64 \
@@ -272,7 +272,7 @@ python scripts/pretrain_apt_mlm.py \
 
 bash実行コマンド：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
   --batch-size 64 \
   --max-steps 200 \
@@ -305,7 +305,7 @@ done.
 
 bash実行コマンド（再生成）：
 ~~~bash
-PYTHONPATH=. python scripts/build_apt_dataset.py \
+PYTHONPATH=. python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif \
   --out-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
   --num-samples 20000 \
@@ -476,7 +476,7 @@ Example augmented files:
 
 bash実行コマンド：
 ~~~bash
-PYTHONPATH=. python scripts/build_apt_dataset.py \
+PYTHONPATH=. python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif_zoo \
   --out-dir data/processed/apt_demo_zoo_grouped_split \
   --num-samples 20000 \
@@ -539,7 +539,7 @@ test OOD Z (test - train): 1
 
 bash実行コマンド：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_grouped_split \
   --device cuda \
   --batch-size 128 \
@@ -566,7 +566,7 @@ seen Z in train (non-PAD): [0, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 30, 74]
 
 bash実行コマンド（file split でデータ生成）：
 ~~~bash
-PYTHONPATH=. python scripts/build_apt_dataset.py \
+PYTHONPATH=. python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif_zoo \
   --out-dir data/processed/apt_demo_zoo_file_split \
   --num-samples 20000 \
@@ -607,7 +607,7 @@ test OOD Z (test - train): 0
 
 bash実行コマンド（学習：file split sanity）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -640,7 +640,7 @@ done.
 
 bash実行コマンド：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
   --batch-size 64 \
   --max-steps 200 \
@@ -672,7 +672,7 @@ done.
 
 bash実行コマンド（再生成）：
 ~~~bash
-PYTHONPATH=. python scripts/build_apt_dataset.py \
+PYTHONPATH=. python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif \
   --out-dir data/processed/apt_demo_zns_box14p5_res0p5_nmax550 \
   --num-samples 20000 \
@@ -839,7 +839,7 @@ Example augmented files:
 
 bash実行コマンド：
 ~~~bash
-PYTHONPATH=. python scripts/build_apt_dataset.py \
+PYTHONPATH=. python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif_zoo \
   --out-dir data/processed/apt_demo_zoo_grouped_split \
   --num-samples 20000 \
@@ -900,7 +900,7 @@ test OOD Z (test - train): 1
 
 bash実行コマンド：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_grouped_split \
   --device cuda \
   --batch-size 128 \
@@ -926,7 +926,7 @@ seen Z in train (non-PAD): [0, 8, 11, 12, 13, 14, 16, 17, 22, 26, 28, 30, 74]
 
 bash実行コマンド（file split でデータ生成）：
 ~~~bash
-PYTHONPATH=. python scripts/build_apt_dataset.py \
+PYTHONPATH=. python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif_zoo \
   --out-dir data/processed/apt_demo_zoo_file_split \
   --num-samples 20000 \
@@ -953,7 +953,7 @@ test OOD Z (test - train): 0
 
 bash実行コマンド（学習：file split sanity）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -1002,7 +1002,7 @@ done.
 
 bash実行コマンド（baseline：10 epochs 目標、途中中断→resume で継続確認）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -1027,7 +1027,7 @@ epoch=0 step=     0 loss=5.1989 acc=0.0009 real=0.0008 empty=0.0011 seen=0.0009 
 
 bash実行コマンド（resume：中断点から再開）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -1068,7 +1068,7 @@ epoch=5 step=   750 loss=0.0122 acc=0.9968 ...
 
 bash実行コマンド（real-only）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -1101,7 +1101,7 @@ done.
 
 bash実行コマンド（E-2：coordsも隠す）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -1141,7 +1141,7 @@ done.
 
 bash実行コマンド（E-3-1: 欠損率を上げる）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -1160,7 +1160,7 @@ python scripts/pretrain_apt_mlm.py \
 
 bash実行コマンド（E-3-2: EMPTYも含める＝mask_mode all）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -1207,7 +1207,7 @@ python scripts/pretrain_apt_mlm.py \
 
 bash実行コマンド（E-4-1: one_axis + weight=1.0）：
 ~~~bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda --preload-device gpu \
   --batch-size 128 --epochs 3 \
@@ -1254,7 +1254,7 @@ done.
 
 bash実行コマンド（E-5: 1-pass 評価）：
 ~~~bash
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda \
@@ -1295,7 +1295,7 @@ Strict token (masked-Z positions): acc=0.2639
 
 bash実行コマンド（E-6: 反復 + greedy）：
 ~~~bash
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda \
@@ -1309,7 +1309,7 @@ python scripts/infill_apt_mlm.py \
 
 bash実行コマンド（E-6: 反復 + temperature sampling）：
 ~~~bash
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda \

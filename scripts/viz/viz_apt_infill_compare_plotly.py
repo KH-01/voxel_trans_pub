@@ -5,7 +5,7 @@
 Compare GT vs Masked Input vs Prediction in Plotly 3D.
 
 Usage:
-python scripts/viz_apt_infill_compare_plotly.py \
+python scripts/viz/viz_apt_infill_compare_plotly.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --split val --index 0 \

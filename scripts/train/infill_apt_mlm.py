@@ -16,7 +16,7 @@ Adds (over E-5):
 - AMP-aware + microbatch-capable to avoid OOM
 
 Usage example:
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda --batch-size 64 --micro-batch-size 64 \

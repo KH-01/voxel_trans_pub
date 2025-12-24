@@ -15,7 +15,7 @@
 - `runs/apt_mlm/<EXP>/config.json`（学習設定・データ仕様リンク込み）
 - `runs/apt_mlm/<EXP>/best.ckpt`（モデル重み）
 - `runs/apt_mlm/<EXP>/metrics.jsonl`（学習ログ）
-- `scripts/infill_apt_mlm.py` の実行ログ（step-wise 指標を含む）
+- `scripts/train/infill_apt_mlm.py` の実行ログ（step-wise 指標を含む）
 - 可視化成果物：
   - `artifacts/fig/*.html`（Plotlyインタラクティブ）
   - `artifacts/fig/*.png`（スライド／添付用）
@@ -83,7 +83,7 @@ pip install -r requirements.txt
 
 ### コマンド（固定）
 ```bash
-python scripts/build_apt_dataset.py \
+python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif_zoo \
   --out-dir data/processed/apt_demo_zoo_file_split \
   --num-samples 20000 \
@@ -134,7 +134,7 @@ PY
 ### コマンド（固定：coordsも隠す／real-only）
 ※exp-nameは提出時に固定する（例：`zoo_file_infill_mt_v1`）
 ```bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -197,7 +197,7 @@ tail -n 5 runs/apt_mlm/zoo_file_infill_mt_v1/metrics.jsonl
 
 ### コマンド（固定：温度0＝argmax、topk=0）
 ```bash
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda \
@@ -212,7 +212,7 @@ python scripts/infill_apt_mlm.py \
 
 ### 追加比較（任意：温度あり）
 ```bash
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda \
@@ -270,7 +270,7 @@ python scripts/infill_apt_mlm.py \
 ```bash
 mkdir -p artifacts/fig
 
-python scripts/viz_apt_sample_plotly.py \
+python scripts/viz/viz_apt_sample_plotly.py \
   --cif data/raw/demo/cif_zoo/Si_diamond.cif \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --out artifacts/fig/sample_Si_diamond.html
@@ -290,7 +290,7 @@ python scripts/viz_apt_sample_plotly.py \
 ```bash
 mkdir -p artifacts/fig
 
-python scripts/viz_apt_infill_compare_plotly.py \
+python scripts/viz/viz_apt_infill_compare_plotly.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --split val --num-batches 2 --seed 0 \
@@ -359,7 +359,7 @@ pip install -U kaleido
 # 付録：最短の“3コマンド（提出用）”
 ## (1) build
 ```bash
-python scripts/build_apt_dataset.py \
+python scripts/data/build_apt_dataset.py \
   --cif-dir data/raw/demo/cif_zoo \
   --out-dir data/processed/apt_demo_zoo_file_split \
   --num-samples 20000 \
@@ -377,7 +377,7 @@ python scripts/build_apt_dataset.py \
 
 ## (2) pretrain
 ```bash
-python scripts/pretrain_apt_mlm.py \
+python scripts/train/pretrain_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --device cuda \
   --preload-device gpu \
@@ -397,7 +397,7 @@ python scripts/pretrain_apt_mlm.py \
 
 ## (3) infill (E-6)
 ```bash
-python scripts/infill_apt_mlm.py \
+python scripts/train/infill_apt_mlm.py \
   --data-dir data/processed/apt_demo_zoo_file_split \
   --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
   --device cuda \

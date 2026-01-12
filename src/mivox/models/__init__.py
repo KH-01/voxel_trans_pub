@@ -1,3 +1,8 @@
-from .apt_input import CrystalInputLayer, CrystalPositionalEmbedding
+from .apt_input import CrystalPositionalEmbedding, CrystalInputLayer
+from .apt_mlm import AptTransformerMLM
 
-__all__ = ["CrystalInputLayer", "CrystalPositionalEmbedding"]
+__all__ = [
+    "CrystalPositionalEmbedding",
+    "CrystalInputLayer",
+    "AptTransformerMLM",
+]

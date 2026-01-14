@@ -1364,3 +1364,581 @@ python scripts/train/infill_apt_mlm.py \
   - 配位（局所）由来なのか
   - 積層（中長距離）由来なのか
   を切り分けるには、箱サイズ・NMAX・マスク戦略の比較が有効
+
+
+# 関連プロンプト
+```bash
+# Role
+あなたは研究用Pythonコードベースのシニアメンテナです。目的は「既存の研究実験を壊さずに改修し、再現性を維持しながら品質を上げる」ことです。
+
+# Non-negotiables（絶対条件）
+- 破壊的変更は禁止（既存API/CLI/入出力の互換性を維持）。
+- 変更は最小限（必要な箇所以外は触らない）。
+- すべての変更は “パッチ” として提示する（unified diff形式）。
+- 追加・更新したテストが必ず含まれること（pytest想定）。
+- 変更の根拠は、与えられたログ・コード・仕様に基づき、推測で断言しない。不明点は「不明」と明記して、検証手順を提示する。
+
+# Inputs（私が与える情報）
+- 失敗ログ（traceback / test failure）
+- 対象リポジトリの関連ファイル（複数）
+- 期待仕様（必要なら）
+- 実行コマンド（pytestやスクリプト）
+```
+
+
+# voxel_trans — APT MLM / Infill / Go-style Generation 工程まとめ（記録）
+
+## 0. このドキュメントの目的
+APT (Atomic Point Tokens) を用いた以下の作業について、これまでの工程・実行ログ・到達点を時系列に整理し、現状の位置（どこまで到達したか）を明確化する。
+
+- (E) 推論・評価（Infill: E-5 / E-6）
+- (G) Go方式（囲碁方式）生成（frontier→score→select→stop/constraints→export→seed/sweep/metrics）
+
+---
+
+## 1. 前提：APT / モデル設定
+
+### 1.1 APT token 形式
+- 1 slot = `[Z, x, y, z]`
+  - `Z`: 原子番号（`0` は Empty、`PAD` や `MASK` は special）
+  - `x,y,z`: 離散格子座標（`0..grid_size-1`）
+- 1 sample の shape は概ね `(nmax, 4)`（例：`nmax=550`）
+
+### 1.2 学習実験設定（例：zoo_mlm_v1）
+`runs/apt_mlm/zoo_mlm_v1/config.json`（主要項目）
+
+- `data_dir`: `data/processed/apt_demo_zoo_grouped_split`
+- `out_dir`: `runs/apt_mlm`
+- `exp_name`: `zoo_mlm_v1`
+- `device`: `cuda`
+- `amp`: `true`
+- `epochs`: `3`
+- `batch_size`: `128`
+- `lr`: `0.0003`
+- `weight_decay`: `0.01`
+- `mask_prob`: `0.15`
+- `d_model`: `256`
+- `nhead`: `8`
+- `num_layers`: `6`
+- `dim_feedforward`: `1024`
+- `dropout`: `0.1`
+- `norm_first`: `false`
+- `seed`: `0`
+
+---
+
+## 2. モデル import / ckpt 読み込み整備（初期トラブル→解消）
+
+### 2.1 nn.Module の所在確認
+`grep -R "class .*nn\.Module" -n src/mivox/models` より、少なくとも以下が存在する：
+- `src/mivox/models/apt_input.py`
+  - `CrystalPositionalEmbedding(nn.Module)`
+  - `CrystalInputLayer(nn.Module)`
+
+### 2.2 generation スクリプトの model 指定形式
+`generate_apt.py` は `--model "module_path:ClassName"` 形式で import する。
+
+初回（placeholder）：
+- `--model "mivox.models.YOUR_MODULE:YOUR_CLASS"`
+- `ModuleNotFoundError: No module named 'mivox.models.YOUR_MODULE'`
+
+解決：
+- 正しい指定へ変更：`--model "mivox.models.apt_mlm:AptTransformerMLM"`
+
+### 2.3 model kwargs 不整合（CrystalInputLayer 引数）
+初期：
+- `TypeError: CrystalInputLayer.__init__() got an unexpected keyword argument 'max_element_z'`
+
+解決：
+- モデル初期化側と `CrystalInputLayer` のインタフェース整合を取り、不要引数を渡さないように調整
+
+### 2.4 ckpt 互換（ckpt_compat / heuristic mapping）
+dry-run 実行時に ckpt_compat report が表示され、重み名の差分を吸収する仕組みを整備。
+
+例：
+- `lm_head.weight -> mlm_head.weight`
+- `lm_head.bias   -> mlm_head.bias`
+
+positional embedding については、一部キー差分が出たが、`strict=False` + drop で forward は可能となった。
+
+---
+
+## 3. Go方式（囲碁方式）生成：G0→G9 の工程
+
+### 3.0 設計思想（要点）
+モデルに「次の座標も吐かせる」依存をやめ、以下の手順で生成を進める。
+
+1) 盤面上の候補点（frontier）を列挙  
+2) 候補点をモデルで評価（score）  
+3) ルールに従って良い点を確定（select）  
+4) stop 条件で終了（stop_criteria）  
+5) 必要なら制約（constraints）で候補除外  
+6) export で xyz/cif に出力  
+7) seed 固定と sweep/metrics で再現性・分布を確認  
+
+---
+
+### G0: generate_apt.py で forward が通る（dry-run）
+実行：
+```bash
+python scripts/generation/generate_apt.py \
+  --ckpt runs/apt_mlm/zoo_mlm_v1/best.ckpt \
+  --model "mivox.models.apt_mlm:AptTransformerMLM" \
+  --model-kwargs-json '{"grid_size":29,"nmax":550,"pad_z":120,"mask_z":121,"empty_z":0,"coord_mask_value":29,"d_model":256,"nhead":8,"num_layers":6,"dim_feedforward":1024,"dropout":0.1,"norm_first":false}' \
+  --device cuda \
+  --dry-run
+```
+
+確認：
+- `tokens shape: (1, 550, 4)`
+- `logits shape: (1, 550, 122)`
+
+---
+
+### G1: frontier（候補点列挙）実装 + テスト
+初期問題：
+- `pytest` で `ModuleNotFoundError: No module named 'mivox'`
+
+状況確認：
+- `python -c "import sys; sys.path.insert(0,'src'); import mivox; print(mivox.__file__)"` は成功
+- pytest 実行時の import パス整備を行い、解消
+
+テスト：
+```bash
+pytest -q tests/test_frontier.py
+```
+結果：
+- `2 passed`
+
+---
+
+### G2: canonicalize（順序不変性への寄せ） + テスト
+テスト：
+```bash
+pytest -q tests/test_frontier.py tests/test_canonicalize.py
+```
+結果：
+- `4 passed`
+
+---
+
+### G3: stop_criteria 実装 + テスト
+初期問題：
+- `mivox.generation.__init__` が `stop_criteria` を import するがファイル未作成
+- `ModuleNotFoundError: No module named 'mivox.generation.stop_criteria'`
+
+解決：
+- `src/mivox/generation/stop_criteria.py` を追加
+- `src/mivox/generation/__init__.py` の参照を整備
+
+テスト：
+```bash
+pytest -q tests/test_frontier.py tests/test_canonicalize.py tests/test_stop_criteria.py
+```
+結果：
+- `8 passed`
+
+---
+
+### G4: scoring（候補点評価） + テスト
+テスト：
+```bash
+pytest -q tests/test_frontier.py tests/test_canonicalize.py tests/test_stop_criteria.py tests/test_scoring.py
+```
+結果：
+- `10 passed`
+
+---
+
+### G5: constraints（幾何制約など） + テスト
+テスト：
+```bash
+pytest -q tests/test_frontier.py tests/test_canonicalize.py tests/test_stop_criteria.py tests/test_scoring.py tests/test_constraints.py
+```
+結果：
+- `13 passed`
+
+観察：
+- `--min-voxel-dist 2` を入れると候補が全滅し、step=0 で stop するケースが発生（仕様どおり）
+  - `[stop] step=0 frontier empty after constraints`
+
+---
+
+### G6: select（選択手続き） + テスト
+テスト：
+```bash
+pytest -q \
+  tests/test_frontier.py \
+  tests/test_canonicalize.py \
+  tests/test_stop_criteria.py \
+  tests/test_scoring.py \
+  tests/test_constraints.py \
+  tests/test_select.py
+```
+結果：
+- `15 passed`
+
+---
+
+### G7: n-add（1 step で複数配置）動作確認
+実行例（n-add=2, min-voxel-dist=2）：
+```bash
+python scripts/generation/generate_apt.py \
+  --ckpt runs/apt_mlm/zoo_mlm_v1/best.ckpt \
+  --model "mivox.models.apt_mlm:AptTransformerMLM" \
+  --model-kwargs-json '{"grid_size":29,"nmax":550,"pad_z":120,"mask_z":121,"empty_z":0,"coord_mask_value":29,"d_model":256,"nhead":8,"num_layers":6,"dim_feedforward":1024,"dropout":0.1,"norm_first":false}' \
+  --device cuda \
+  --go-style \
+  --steps 10 \
+  --n-add 2 \
+  --min-steps-before-stop 10 \
+  --empty-stop-threshold 0.99 \
+  --min-nonempty-prob 0.01 \
+  --stop-topk 10 \
+  --frontier-limit 256 \
+  --min-voxel-dist 2 \
+  --log-top-candidates 10 \
+  --out-prefix artifacts/gen/go_gen_g7_mind2_n2
+```
+
+ログ例（特徴）：
+- `[step 000] frontier raw=24 after_constraints=6 after_limit=6 hop_eff=2 n_add=2`
+- `[step 000.00] ...` と `[step 000.01] ...` の2回配置が 1 step 内に発生
+
+---
+
+### G8: export（npy → xyz / cif）+ テスト
+実行（xyz/meta）：
+```bash
+python scripts/generation/export_apt.py \
+  --in-npy artifacts/gen/go_gen_g7_mind2_n2.npy \
+  --out-prefix artifacts/gen/go_gen_g7_mind2_n2 \
+  --voxel-size 0.5 \
+  --grid-size 29 \
+  --center
+```
+
+実行（+ cif）：
+```bash
+python scripts/generation/export_apt.py \
+  --in-npy artifacts/gen/go_gen_g7_mind2_n2.npy \
+  --out-prefix artifacts/gen/go_gen_g7_mind2_n2 \
+  --voxel-size 0.5 \
+  --grid-size 29 \
+  --center \
+  --write-cif
+```
+
+生成物：
+- `artifacts/gen/go_gen_g7_mind2_n2.xyz`
+- `artifacts/gen/go_gen_g7_mind2_n2.cif`
+- `artifacts/gen/go_gen_g7_mind2_n2.meta.json`
+
+テスト：
+```bash
+pytest -q tests/test_export.py
+```
+結果：
+- `2 passed`
+
+---
+
+### G9: seed 固定・sweep・metrics・再現性検証
+#### G9-1: seed テスト
+```bash
+pytest -q tests/test_seed.py
+```
+結果：
+- `1 passed`
+
+#### G9-2: seeded 生成（deterministic）
+```bash
+python scripts/generation/generate_apt_seeded.py \
+  --seed 0 \
+  --deterministic \
+  --ckpt runs/apt_mlm/zoo_mlm_v1/best.ckpt \
+  --model "mivox.models.apt_mlm:AptTransformerMLM" \
+  --model-kwargs-json '{"grid_size":29,"nmax":550,"pad_z":120,"mask_z":121,"empty_z":0,"coord_mask_value":29,"d_model":256,"nhead":8,"num_layers":6,"dim_feedforward":1024,"dropout":0.1,"norm_first":false}' \
+  --device cuda \
+  --go-style \
+  --steps 50 \
+  --out-prefix artifacts/gen/go_gen_seed0
+```
+
+#### G9-3: sweep 実行時の JSON エラーと修正
+`scripts/run_generation_sweep.sh` 実行で一度失敗：
+
+- `json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes`
+- `Invalid JSON: {grid_size:29,...}`（キーが `"` で囲われていない）
+
+対処：
+- `--model-kwargs-json` を「正しい JSON（必ずダブルクォート）」に修正して sweep を完走
+
+#### G9-4: sweep 成果物
+- `artifacts/gen/sweep/seed0..seed9/go_gen.npy` が保存
+- `[done] sweep saved under: artifacts/gen/sweep`
+
+#### G9-5: metrics 集計
+実行：
+```bash
+python scripts/generation/collect_generation_metrics.py \
+  --glob "artifacts/gen/sweep/**/go_gen.npy" \
+  --out "artifacts/gen/metrics_generation.jsonl"
+```
+
+確認：
+```bash
+wc -l artifacts/gen/metrics_generation.jsonl
+# 10
+
+head -n 3 artifacts/gen/metrics_generation.jsonl
+# {"path": "artifacts/gen/sweep/seed0/go_gen.npy", "n_valid_slots": 51, "n_atoms": 51, "composition": {"28": 50, "8": 1}}
+# {"path": "artifacts/gen/sweep/seed1/go_gen.npy", "n_valid_slots": 51, "n_atoms": 51, "composition": {"28": 50, "8": 1}}
+# {"path": "artifacts/gen/sweep/seed2/go_gen.npy", "n_valid_slots": 51, "n_atoms": 51, "composition": {"28": 50, "8": 1}}
+```
+
+観察：
+- 少なくとも seed0〜seed2 は同一 composition（例：`{"28": 50, "8": 1}`）が出ている
+
+#### G9-6: 再現性（seed9）SHA256 一致
+再生成：
+```bash
+python scripts/generation/generate_apt_seeded.py \
+  --seed 9 --deterministic \
+  --ckpt runs/apt_mlm/zoo_mlm_v1/best.ckpt \
+  --model "mivox.models.apt_mlm:AptTransformerMLM" \
+  --model-kwargs-json '{"grid_size":29,"nmax":550,"pad_z":120,"mask_z":121,"empty_z":0,"coord_mask_value":29,"d_model":256,"nhead":8,"num_layers":6,"dim_feedforward":1024,"dropout":0.1,"norm_first":false}' \
+  --device cuda --go-style --steps 50 \
+  --out-prefix artifacts/gen/sweep_repro/seed9/go_gen
+```
+
+比較：
+```bash
+sha256sum artifacts/gen/sweep/seed9/go_gen.npy artifacts/gen/sweep_repro/seed9/go_gen.npy
+```
+
+結果：
+- SHA256 が一致し、seed+deterministic による完全再現を確認
+
+---
+
+## 4. 推論・評価（Infill）工程：E-5 / E-6
+
+## E-5: 推論・評価スクリプト（1-pass argmax infill）
+
+### 目的
+- 学習したモデルが実際に欠損補完できるかを推論スクリプトで確認する
+- 学習中の val_acc は「訓練時マスクに対する分類」なので、infill での挙動を別途確認する
+
+### 設計
+- `best.ckpt` をロード
+- 同じマスク（Z + coords）を適用
+- 1 回 forward して argmax で復元（反復なし）
+- 指標：
+  - Z masked accuracy
+  - coord masked accuracy（total + per-axis）
+  - strict token accuracy（masked-Z 位置で Z と該当 coords が一致）
+
+### 実行コマンド（E-5: 1-pass 評価）
+```bash
+python scripts/train/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --seed 0 --amp
+```
+
+### 出力例（確認済み）
+```text
+=== E-5 infill eval summary (1-pass argmax) ===
+Z    : acc=0.9626  n=42289
+Coord: acc=0.2691  n=42289  (x=0.2988, y=0.2897, z=0.2188)
+Strict token (masked-Z positions): acc=0.2639
+```
+
+### メモ
+- OOM の場合は `--batch-size` を下げるか `--micro-batch-size` を小さくする
+- strict が低い理由は coord の精度が低いため（Z は高い）
+
+---
+
+## E-6: 反復 infill（iterative refinement）
+
+### 目的
+- 1-pass では一度に決め打ちするため、局所的に間違えた補完が回復しにくい
+- 反復により「埋め直し」を行い、infill の改善余地があるかを確認する
+
+### 設計（E-6）
+- マスク位置は固定（初回の mask_pos を保持）
+- step ごとに forward → サンプリング（temperature/topk） → tokens を更新
+- step ごとに指標を出力：
+  - Z acc / coord acc / strict
+- `temperature=0.0` は greedy（argmax）
+- `temperature>0` は確率的サンプル（探索）
+
+### 実行コマンド（E-6: 反復 + greedy）
+```bash
+python scripts/train/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --steps 10 --temperature 0.0 --topk 0 \
+  --seed 0 --amp
+```
+
+### 実行コマンド（E-6: 反復 + temperature sampling）
+```bash
+python scripts/train/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --steps 10 --temperature 1.0 --topk 0 \
+  --seed 0 --amp
+```
+
+### 観察（確認済み）
+- 多くの設定で **step=1 が best_strict**
+- 反復で改善しない／悪化する傾向
+
+### 解釈（暫定）
+- 現設計は「毎 step で全 masked を更新」しており、誤りが再注入されて揺れる可能性がある
+- 反復を改善につなげるには、以下の導入が必要になることが多い：
+  - 確信度（max prob）で上位だけ確定し、マスク集合を段階的に減らす（MaskGIT 風）
+  - step ごとに温度や topk をスケジュールする
+  - strict を直接改善する目的関数（もしくは補助損失）を導入する
+
+---
+
+## 5. 現状の位置（到達点サマリ）
+
+### 5.1 Go方式生成（G系）
+到達：
+- frontier / canonicalize / stop_criteria / scoring / constraints / select を実装
+- 主要テストが通過（最終状態：少なくとも `15 passed` を確認）
+- n-add による複数配置が動作
+- export（xyz/cif）まで動作し、export テストも通過
+- seed + deterministic による完全再現（SHA256一致）を確認
+- sweep（seed0..seed9）を実行し、metrics を jsonl に集計できる状態
+
+残課題（現状観察ベース）：
+- sweep の composition が極端に偏る（例：Ni=28 が支配的）傾向が見えるため、
+  モデル側（学習データ・損失・mask設計・評価戦略）か生成側（スコア・制約・候補生成の設計）で
+  多様性を出す工夫が今後必要になる可能性がある（要検証）。
+
+### 5.2 Infill 推論評価（E系）
+到達：
+- E-5（1-pass argmax infill）で評価系が成立し、代表値を確認済み
+  - Z acc は高いが、coord acc が低く strict を押し下げる傾向
+- E-6（反復 infill）も実行でき、step=1 が best_strict になりがちという挙動を確認済み
+
+残課題（暫定）：
+- iterative refinement の改善には MaskGIT 風の確信度確定やスケジュールが必要になりうる
+
+---
+
+## 6. 付録：よく使うコマンド集（再掲）
+
+### Go-style 生成（基本）
+```bash
+python scripts/generation/generate_apt.py \
+  --ckpt runs/apt_mlm/zoo_mlm_v1/best.ckpt \
+  --model "mivox.models.apt_mlm:AptTransformerMLM" \
+  --model-kwargs-json '{"grid_size":29,"nmax":550,"pad_z":120,"mask_z":121,"empty_z":0,"coord_mask_value":29,"d_model":256,"nhead":8,"num_layers":6,"dim_feedforward":1024,"dropout":0.1,"norm_first":false}' \
+  --device cuda \
+  --go-style \
+  --steps 50 \
+  --min-steps-before-stop 10 \
+  --empty-stop-threshold 0.99 \
+  --min-nonempty-prob 0.01 \
+  --stop-topk 10 \
+  --frontier-limit 64 \
+  --log-top-candidates 10 \
+  --out-prefix artifacts/gen/go_gen
+```
+
+### Go-style 生成（n-add / min-voxel-dist）
+```bash
+python scripts/generation/generate_apt.py \
+  --ckpt runs/apt_mlm/zoo_mlm_v1/best.ckpt \
+  --model "mivox.models.apt_mlm:AptTransformerMLM" \
+  --model-kwargs-json '{"grid_size":29,"nmax":550,"pad_z":120,"mask_z":121,"empty_z":0,"coord_mask_value":29,"d_model":256,"nhead":8,"num_layers":6,"dim_feedforward":1024,"dropout":0.1,"norm_first":false}' \
+  --device cuda \
+  --go-style \
+  --steps 10 \
+  --n-add 2 \
+  --frontier-limit 256 \
+  --min-voxel-dist 2 \
+  --out-prefix artifacts/gen/go_gen_nadd2_mind2
+```
+
+### export（xyz/cif）
+```bash
+python scripts/generation/export_apt.py \
+  --in-npy artifacts/gen/go_gen.npy \
+  --out-prefix artifacts/gen/go_gen \
+  --voxel-size 0.5 \
+  --grid-size 29 \
+  --center \
+  --write-cif
+```
+
+### sweep metrics 集計
+```bash
+python scripts/generation/collect_generation_metrics.py \
+  --glob "artifacts/gen/sweep/**/go_gen.npy" \
+  --out "artifacts/gen/metrics_generation.jsonl"
+```
+
+### E-5: 1-pass infill
+```bash
+python scripts/train/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --seed 0 --amp
+```
+
+### E-6: iterative infill（greedy）
+```bash
+python scripts/train/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --steps 10 --temperature 0.0 --topk 0 \
+  --seed 0 --amp
+```
+
+### E-6: iterative infill（temperature sampling）
+```bash
+python scripts/train/infill_apt_mlm.py \
+  --data-dir data/processed/apt_demo_zoo_file_split \
+  --ckpt runs/apt_mlm/zoo_file_infill_mt_v1/best.ckpt \
+  --device cuda \
+  --batch-size 64 --micro-batch-size 64 \
+  --split val --num-batches 20 --shuffle \
+  --mask-prob 0.15 --mask-mode real \
+  --mask-coords --coord-mask-strategy one_axis \
+  --steps 10 --temperature 1.0 --topk 0 \
+  --seed 0 --amp
+```
+```

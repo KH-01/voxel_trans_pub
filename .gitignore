@@ -23,5 +23,5 @@ runs/
 **/*.pth
 **/*.onnx
 
-# artifacts
-artifacts/
+# archive
+archive/
